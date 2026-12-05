@@ -125,12 +125,47 @@ Edit `settings.json` (changes apply automatically on the next 5-second tick with
 | `idleTimeoutMinutes` | `number` | `30` | Clear Standby card after N minutes of inactivity (`0` = never). |
 | `showButtons` | `boolean` | `true` | Show profile action buttons (`T3 Code`, `GitHub`). |
 | `buttons` | `{ label, url }[]` | T3 Code + GitHub | Custom buttons (max 2, label up to 32 chars). |
+| `peerServer` | `object` | `{ enabled: false, port: 37731, ... }` | Optional HTTP status server for multi-machine Tailnet sync. |
+| `peers` | `object[]` | `[]` | Peer endpoints (`{ name, url, token, includeTokenStats }`) to merge into Discord presence. |
+
+### Multi-Machine Peer Sync (Optional)
+
+Run the daemon on multiple machines (e.g., Windows desktop + macOS laptop) and link them over Tailscale so whichever machine is active updates Discord with combined active models and Today / Month / All-Time token totals.
+
+1. Generate a shared secret token (never commit `settings.json`):
+   ```bash
+   node -e 'console.log(require("node:crypto").randomBytes(32).toString("hex"))'
+   ```
+2. On each machine, enable `peerServer` and list the other machine(s) under `peers` in `settings.json`:
+   ```json
+   {
+     "peerServer": {
+       "enabled": true,
+       "host": "0.0.0.0",
+       "port": 37731,
+       "token": "REPLACE_WITH_SHARED_HEX_TOKEN",
+       "label": "Mac",
+       "allowTailnetOnly": true
+     },
+     "peers": [
+       {
+         "name": "PC",
+         "url": "http://100.x.y.z:37731/status",
+         "token": "REPLACE_WITH_SHARED_HEX_TOKEN",
+         "includeTokenStats": true
+       }
+     ]
+   }
+   ```
+   - `allowTailnetOnly: true` restricts `GET /status` to loopback and Tailscale CGNAT (`100.64.0.0/10`) / IPv6 (`fd7a:115c:a1e0::/48`) peers, plus requires `Authorization: Bearer <token>`.
+   - `peer-cache.json` remembers each peer's token counts while offline so Today / Month / All-Time totals remain accurate.
 
 ### Environment Overrides
 
 - `T3_HOME`: Override T3 Code data directory (defaults to `~/.t3`).
 - `T3_PRESENCE_CONFIG`: Path to `settings.json`.
 - `T3_PRESENCE_STATUS`: Path to `status.json`.
+- `T3_PRESENCE_PEER_CACHE`: Path to `peer-cache.json`.
 
 ## Development & Tests
 
