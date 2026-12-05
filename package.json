@@ -1,0 +1,34 @@
+{
+  "name": "t3code-discord-presence",
+  "version": "1.0.0",
+  "description": "Zero-dependency Discord Rich Presence daemon for T3 Code showing all active AI models and Today / Month / All-Time token usage.",
+  "type": "module",
+  "private": false,
+  "license": "MIT",
+  "engines": {
+    "node": ">=22.5.0"
+  },
+  "bin": {
+    "t3code-discord-presence": "./src/presence.mjs"
+  },
+  "scripts": {
+    "start": "node ./src/presence.mjs",
+    "check": "node ./src/presence.mjs --check",
+    "check:idle": "node ./src/presence.mjs --check-idle",
+    "test": "node --test ./test/presence.test.mjs"
+  },
+  "keywords": [
+    "t3code",
+    "discord",
+    "rich-presence",
+    "discord-rpc",
+    "ai",
+    "codex",
+    "claude",
+    "antigravity"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/lingmulongtai/t3code-discord-presence.git"
+  }
+}

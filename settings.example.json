@@ -1,0 +1,19 @@
+{
+  "enabled": true,
+  "applicationId": "YOUR_DISCORD_APPLICATION_ID",
+  "iconTheme": "nightly",
+  "showProject": false,
+  "showBranch": false,
+  "showThreadTitle": false,
+  "showAllActiveModels": true,
+  "showTokenStats": true,
+  "showAction": true,
+  "showContextUsage": true,
+  "showParallelCount": true,
+  "showIdle": true,
+  "idleTimeoutMinutes": 30,
+  "showButtons": true,
+  "hiddenProjectPatterns": [
+    "OneDrive"
+  ]
+}
