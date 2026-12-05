@@ -15,5 +15,14 @@
   "showButtons": true,
   "hiddenProjectPatterns": [
     "OneDrive"
-  ]
+  ],
+  "peerServer": {
+    "enabled": false,
+    "host": "0.0.0.0",
+    "port": 37731,
+    "token": "",
+    "label": "",
+    "allowTailnetOnly": true
+  },
+  "peers": []
 }

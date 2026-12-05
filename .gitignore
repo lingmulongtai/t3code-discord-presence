@@ -1,5 +1,6 @@
 settings.json
 status.json
+peer-cache.json
 *.log
 .DS_Store
 Thumbs.db

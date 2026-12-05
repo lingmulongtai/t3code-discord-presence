@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { randomUUID } from "node:crypto";
+import { randomUUID, timingSafeEqual } from "node:crypto";
 import {
   existsSync,
   readdirSync,
@@ -9,14 +9,16 @@ import {
   unlinkSync,
   writeFileSync,
 } from "node:fs";
+import { createServer as createHttpServer } from "node:http";
 import { createConnection, createServer } from "node:net";
-import { homedir, tmpdir, userInfo } from "node:os";
+import { homedir, hostname, tmpdir, userInfo } from "node:os";
 import { join, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { fileURLToPath } from "node:url";
 
 const INTERVAL_MS = 5_000;
 const CATALOG_TTL_MS = 60_000;
+const PEER_FETCH_TIMEOUT_MS = 1_500;
 const T3_DIR = process.env.T3_HOME ? resolve(process.env.T3_HOME) : join(homedir(), ".t3");
 const USERDATA_DIR = join(T3_DIR, "userdata");
 const DATABASE_PATH = join(USERDATA_DIR, "statev2.sqlite");
@@ -28,6 +30,10 @@ const SIBLING_CONFIG = fileURLToPath(new URL("./settings.json", import.meta.url)
 const PARENT_CONFIG = fileURLToPath(new URL("../settings.json", import.meta.url));
 const SIBLING_STATUS = fileURLToPath(new URL("./status.json", import.meta.url));
 const PARENT_STATUS = fileURLToPath(new URL("../status.json", import.meta.url));
+const SIBLING_PEER_CACHE = fileURLToPath(new URL("./peer-cache.json", import.meta.url));
+const PARENT_PEER_CACHE = fileURLToPath(new URL("../peer-cache.json", import.meta.url));
+
+const USE_PARENT_FILES = existsSync(PARENT_CONFIG) && !existsSync(SIBLING_CONFIG);
 
 const CONFIG_PATH =
   process.env.T3_PRESENCE_CONFIG ||
@@ -37,9 +43,9 @@ const CONFIG_PATH =
       ? PARENT_CONFIG
       : SIBLING_CONFIG);
 
-const STATUS_PATH =
-  process.env.T3_PRESENCE_STATUS ||
-  (existsSync(PARENT_CONFIG) && !existsSync(SIBLING_CONFIG) ? PARENT_STATUS : SIBLING_STATUS);
+const STATUS_PATH = process.env.T3_PRESENCE_STATUS || (USE_PARENT_FILES ? PARENT_STATUS : SIBLING_STATUS);
+const PEER_CACHE_PATH =
+  process.env.T3_PRESENCE_PEER_CACHE || (USE_PARENT_FILES ? PARENT_PEER_CACHE : SIBLING_PEER_CACHE);
 
 const DEFAULT_CONFIG = {
   enabled: true,
@@ -61,6 +67,15 @@ const DEFAULT_CONFIG = {
     { label: "🌌 T3 Code", url: "https://t3.codes" },
     { label: "⚡ GitHub", url: "https://github.com/pingdotgg/t3code" },
   ],
+  peerServer: {
+    enabled: false,
+    host: "0.0.0.0",
+    port: 37731,
+    token: "",
+    label: "",
+    allowTailnetOnly: true,
+  },
+  peers: [],
 };
 
 const THEME_ICONS = {
@@ -144,6 +159,11 @@ export function loadConfig(configPath = CONFIG_PATH) {
       ? raw.hiddenProjectPatterns
       : DEFAULT_CONFIG.hiddenProjectPatterns,
     buttons: Array.isArray(raw.buttons) ? raw.buttons : DEFAULT_CONFIG.buttons,
+    peerServer: {
+      ...DEFAULT_CONFIG.peerServer,
+      ...(raw.peerServer && typeof raw.peerServer === "object" ? raw.peerServer : {}),
+    },
+    peers: Array.isArray(raw.peers) ? raw.peers : DEFAULT_CONFIG.peers,
   };
 }
 
@@ -288,7 +308,7 @@ export function formatModelSlugFallback(slug) {
 }
 
 function resolveModelInfo(providerId, modelSlug, optionsJson, catalog) {
-  const providerMeta = catalog.providers[providerId];
+  const providerMeta = catalog?.providers?.[providerId];
   const modelMeta = modelSlug ? providerMeta?.models?.get(modelSlug) : undefined;
   const modelName = modelMeta?.name ?? formatModelSlugFallback(modelSlug);
   const providerDisplayName =
@@ -423,33 +443,22 @@ export function formatProject(projectTitle, branch, config) {
   return branchClean ? `📁 ${clean} (${branchClean})` : `📁 ${clean}`;
 }
 
-function shortTokens(n) {
-  if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(1)}M`;
-  if (n >= 1_000) return `${Math.round(n / 1_000)}k`;
-  return String(n);
-}
-
-function formatContext(ctxRaw) {
+function getContextPct(ctxRaw) {
   if (typeof ctxRaw !== "string" || !ctxRaw) return null;
   try {
     const parsed = JSON.parse(ctxRaw);
     const used = Number(parsed?.usedTokens);
     const max = Number(parsed?.maxTokens);
     if (!Number.isFinite(used) || !Number.isFinite(max) || max <= 0) return null;
-    const pct = Math.min(100, Math.max(0, Math.round((used / max) * 100)));
-    return {
-      pct,
-      shortBadge: `📊 ${pct}%`,
-      fullBadge: `📊 ${shortTokens(used)}/${shortTokens(max)} (${pct}%)`,
-    };
+    return Math.min(100, Math.max(0, Math.round((used / max) * 100)));
   } catch {
     return null;
   }
 }
 
 function resolveButtons(config) {
-  if (config.showButtons === false) return undefined;
-  if (!Array.isArray(config.buttons)) return undefined;
+  if (config?.showButtons === false) return undefined;
+  if (!Array.isArray(config?.buttons)) return undefined;
   const valid = [];
   for (const btn of config.buttons) {
     if (!btn || typeof btn.label !== "string" || typeof btn.url !== "string") continue;
@@ -639,8 +648,9 @@ function readCachedSummaryFallback(todayKey, monthPrefix) {
 function getTokenUsageStats(db) {
   const now = new Date();
   const pad2 = (n) => String(n).padStart(2, "0");
-  const todayKey = `${now.getFullYear()}-${pad2(now.getMonth() + 1)}-${pad2(now.getDate())}`;
-  const monthPrefix = `${now.getFullYear()}-${pad2(now.getMonth() + 1)}-`;
+  const monthKey = `${now.getFullYear()}-${pad2(now.getMonth() + 1)}`;
+  const todayKey = `${monthKey}-${pad2(now.getDate())}`;
+  const monthPrefix = `${monthKey}-`;
   const todayStartMs = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
   const monthStartMs = new Date(now.getFullYear(), now.getMonth(), 1).getTime();
 
@@ -671,33 +681,37 @@ function getTokenUsageStats(db) {
   let deltaToday = 0;
   let deltaMonth = 0;
   let deltaAll = 0;
-  try {
-    const todayStartIso = new Date(todayStartMs).toISOString();
-    const monthStartIso = new Date(monthStartMs).toISOString();
-    const sinceIso = maxCacheTs > 0 ? new Date(maxCacheTs).toISOString() : "1970-01-01T00:00:00.000Z";
-    const tokExpr = `
-      (COALESCE(json_extract(payload_json, '$.turnTokenUsage.inputTokens'), 0)
-       + COALESCE(json_extract(payload_json, '$.turnTokenUsage.cacheCreationTokens'), 0)
-       + COALESCE(json_extract(payload_json, '$.turnTokenUsage.outputTokens'), 0))
-    `;
-    const row = db
-      .prepare(`
-        SELECT
-          SUM(CASE WHEN completed_at >= ? THEN ${tokExpr} ELSE 0 END) AS delta_today,
-          SUM(CASE WHEN completed_at >= ? THEN ${tokExpr} ELSE 0 END) AS delta_month,
-          SUM(${tokExpr}) AS delta_all
-        FROM orchestration_v2_projection_provider_turns
-        WHERE completed_at > ?
-      `)
-      .get(todayStartIso, monthStartIso, sinceIso);
-    deltaToday = Number(row?.delta_today) || 0;
-    deltaMonth = Number(row?.delta_month) || 0;
-    deltaAll = Number(row?.delta_all) || 0;
-  } catch {
-    // Ignore SQLite delta failures and fall back to cache totals.
+  if (db) {
+    try {
+      const todayStartIso = new Date(todayStartMs).toISOString();
+      const monthStartIso = new Date(monthStartMs).toISOString();
+      const sinceIso = maxCacheTs > 0 ? new Date(maxCacheTs).toISOString() : "1970-01-01T00:00:00.000Z";
+      const tokExpr = `
+        (COALESCE(json_extract(payload_json, '$.turnTokenUsage.inputTokens'), 0)
+         + COALESCE(json_extract(payload_json, '$.turnTokenUsage.cacheCreationTokens'), 0)
+         + COALESCE(json_extract(payload_json, '$.turnTokenUsage.outputTokens'), 0))
+      `;
+      const row = db
+        .prepare(`
+          SELECT
+            SUM(CASE WHEN completed_at >= ? THEN ${tokExpr} ELSE 0 END) AS delta_today,
+            SUM(CASE WHEN completed_at >= ? THEN ${tokExpr} ELSE 0 END) AS delta_month,
+            SUM(${tokExpr}) AS delta_all
+          FROM orchestration_v2_projection_provider_turns
+          WHERE completed_at > ?
+        `)
+        .get(todayStartIso, monthStartIso, sinceIso);
+      deltaToday = Number(row?.delta_today) || 0;
+      deltaMonth = Number(row?.delta_month) || 0;
+      deltaAll = Number(row?.delta_all) || 0;
+    } catch {
+      // Ignore SQLite delta failures and fall back to cache totals.
+    }
   }
 
   return {
+    todayKey,
+    monthKey,
     today: baseToday + deltaToday,
     month: baseMonth + deltaMonth,
     all: baseAll + deltaAll,
@@ -746,8 +760,19 @@ export function summarizeActiveModels(activeRuns, catalog = { providers: {} }) {
   const seenProviders = new Set();
 
   for (const run of activeRuns) {
-    if (typeof run.model !== "string" || !run.model.trim()) continue;
-    const info = resolveModelInfo(run.provider, run.model, run.model_options, catalog);
+    const hasPreResolved = typeof run.modelName === "string" && run.modelName.trim();
+    const rawSlug = run.model ?? run.modelSlug;
+    if (!hasPreResolved && (typeof rawSlug !== "string" || !rawSlug.trim())) continue;
+
+    const info = hasPreResolved
+      ? {
+          modelName: run.modelName.trim(),
+          providerDisplayName:
+            run.providerDisplayName ?? PROVIDER_NAMES[run.provider] ?? capitalize(run.provider || "Agent"),
+          providerEmoji: run.providerEmoji ?? PROVIDER_EMOJIS[run.provider] ?? "🤖",
+        }
+      : resolveModelInfo(run.provider, rawSlug, run.model_options, catalog);
+
     if (!seenProviders.has(info.providerDisplayName)) {
       seenProviders.add(info.providerDisplayName);
       providerNames.push(info.providerDisplayName);
@@ -775,107 +800,40 @@ export function summarizeActiveModels(activeRuns, catalog = { providers: {} }) {
   };
 }
 
-function buildIdleActivity(latestCompleted, todayStats, tokenStats, catalog, config) {
-  if (config.showIdle === false) return null;
-
-  const completedMs = latestCompleted?.completed_at ? Date.parse(latestCompleted.completed_at) : NaN;
-  if (
-    Number.isFinite(completedMs) &&
-    typeof config.idleTimeoutMinutes === "number" &&
-    config.idleTimeoutMinutes > 0 &&
-    Date.now() - completedMs > config.idleTimeoutMinutes * 60_000
-  ) {
-    return null;
-  }
-
-  const idleStartMs = Number.isFinite(completedMs) ? completedMs : idleFallbackStartMs;
-  const lastInfo = latestCompleted?.model
-    ? resolveModelInfo(latestCompleted.provider, latestCompleted.model, latestCompleted.model_options, catalog)
-    : null;
-  const projectLabel = latestCompleted
-    ? formatProject(latestCompleted.project_title, latestCompleted.branch, config)
-    : null;
-
-  const details = clampText(
-    lastInfo ? `🌙 Standby · Last: ${lastInfo.modelName}` : "🌙 Standby · Ready to build",
-  );
-  const runsToday = Number(todayStats?.runs_today ?? 0);
-  const threadsToday = Number(todayStats?.threads_today ?? 0);
-  const stateParts = [];
-  if (projectLabel) stateParts.push(projectLabel);
-  if (config.showTokenStats !== false && tokenStats?.all > 0) {
-    stateParts.push(formatTokenStatsLine(tokenStats));
-  } else {
-    stateParts.push(`🔥 ${runsToday} runs · ${threadsToday} threads today`);
-  }
-  const state = clampText(stateParts.join(" · "));
-
-  const largeText = clampText(`🌌 T3 Code ${catalog.t3Version} · Standby · 🔥 ${runsToday} runs today`);
-  const assets = {
-    large_image: resolveLargeImage(config),
-    ...(largeText ? { large_text: largeText } : {}),
-  };
-
-  if (lastInfo) {
-    assets.small_image = resolveSmallImage(latestCompleted.provider, latestCompleted.model, config);
-    const smallText = clampText(`💤 Idle · Last: ${lastInfo.providerDisplayName}`);
-    if (smallText) assets.small_text = smallText;
-  }
-
-  const buttons = resolveButtons(config);
-  return {
-    type: 0,
-    ...(details ? { details } : {}),
-    ...(state ? { state } : {}),
-    timestamps: { start: Math.floor(idleStartMs / 1_000) },
-    assets,
-    ...(buttons ? { buttons } : {}),
-    instance: false,
-  };
-}
-
-export function readActivity(config = loadConfig(), options = {}) {
+export function readLocalSnapshot(config = loadConfig(), options = {}) {
   const catalog = getCatalog();
-  const db = new DatabaseSync(DATABASE_PATH, { readOnly: true, timeout: 2_000 });
+  const host =
+    String(config?.peerServer?.label || hostname() || "local")
+      .trim()
+      .slice(0, 32) || "local";
+  const t3Running = options.forceT3Running ?? isT3Running();
+
+  let db = null;
   try {
-    const activeRuns = options.forceIdle
-      ? []
-      : db
-          .prepare(`
-            SELECT
-              run.run_id,
-              run.thread_id,
-              run.provider,
-              COALESCE(
-                NULLIF(json_extract(turn.payload_json, '$.model'), ''),
-                json_extract(run.payload_json, '$.modelSelection.model')
-              ) AS model,
-              json_extract(run.payload_json, '$.modelSelection.options') AS model_options,
-              json_extract(run.payload_json, '$.startedAt') AS started_at,
-              run.requested_at,
-              thread.title AS thread_title,
-              thread.runtime_mode,
-              thread.interaction_mode,
-              json_extract(thread.payload_json, '$.branch') AS branch,
-              proj.title AS project_title,
-              json_extract(pt.payload_json, '$.contextUsage') AS context_usage
-            FROM orchestration_v2_projection_runs run
-            LEFT JOIN orchestration_v2_projection_threads thread ON thread.thread_id = run.thread_id
-            LEFT JOIN projection_projects proj ON proj.project_id = thread.project_id
-            LEFT JOIN orchestration_v2_projection_run_attempts attempt
-              ON attempt.attempt_id = json_extract(run.payload_json, '$.activeAttemptId')
-            LEFT JOIN orchestration_v2_projection_provider_turns turn
-              ON turn.provider_turn_id = attempt.provider_turn_id AND turn.status = 'running'
-            LEFT JOIN orchestration_v2_projection_provider_threads pt
-              ON pt.provider_thread_id = attempt.provider_thread_id
-            LEFT JOIN orchestration_v2_projection_provider_sessions session
-              ON session.provider_session_id = pt.provider_session_id
-            WHERE run.status = 'running'
-              AND run.completed_at IS NULL
-              AND (session.status IS NULL OR session.status != 'stopped')
-            ORDER BY started_at DESC, run.requested_at DESC
-          `)
-          .all();
+    if (existsSync(DATABASE_PATH)) {
+      db = new DatabaseSync(DATABASE_PATH, { readOnly: true, timeout: 2_000 });
+    }
+
+    const tokenStats =
+      config?.showTokenStats !== false
+        ? getTokenUsageStats(db)
+        : { todayKey: "", monthKey: "", today: 0, month: 0, all: 0 };
+
+    if (!db) {
+      return {
+        version: 1,
+        host,
+        t3Running,
+        t3Version: catalog.t3Version,
+        activeRuns: [],
+        subagentCount: 0,
+        runsToday: 0,
+        threadsToday: 0,
+        lastCompleted: null,
+        tokenStats,
+        updatedAt: new Date().toISOString(),
+      };
+    }
 
     const todayStart = new Date();
     todayStart.setHours(0, 0, 0, 0);
@@ -886,154 +844,534 @@ export function readActivity(config = loadConfig(), options = {}) {
         WHERE requested_at >= ?
       `)
       .get(todayStart.toISOString());
+    const runsToday = Number(todayStats?.runs_today ?? 0);
+    const threadsToday = Number(todayStats?.threads_today ?? 0);
 
-    const tokenStats = config.showTokenStats !== false ? getTokenUsageStats(db) : { today: 0, month: 0, all: 0 };
+    const rawActiveRuns =
+      !t3Running || options.forceIdle
+        ? []
+        : db
+            .prepare(`
+              SELECT
+                run.run_id,
+                run.thread_id,
+                run.provider,
+                COALESCE(
+                  NULLIF(json_extract(turn.payload_json, '$.model'), ''),
+                  json_extract(run.payload_json, '$.modelSelection.model')
+                ) AS model,
+                json_extract(run.payload_json, '$.modelSelection.options') AS model_options,
+                json_extract(run.payload_json, '$.startedAt') AS started_at,
+                run.requested_at,
+                thread.interaction_mode,
+                json_extract(pt.payload_json, '$.contextUsage') AS context_usage
+              FROM orchestration_v2_projection_runs run
+              LEFT JOIN orchestration_v2_projection_threads thread ON thread.thread_id = run.thread_id
+              LEFT JOIN orchestration_v2_projection_run_attempts attempt
+                ON attempt.attempt_id = json_extract(run.payload_json, '$.activeAttemptId')
+              LEFT JOIN orchestration_v2_projection_provider_turns turn
+                ON turn.provider_turn_id = attempt.provider_turn_id AND turn.status = 'running'
+              LEFT JOIN orchestration_v2_projection_provider_threads pt
+                ON pt.provider_thread_id = attempt.provider_thread_id
+              LEFT JOIN orchestration_v2_projection_provider_sessions session
+                ON session.provider_session_id = pt.provider_session_id
+              WHERE run.status = 'running'
+                AND run.completed_at IS NULL
+                AND (session.status IS NULL OR session.status != 'stopped')
+              ORDER BY started_at DESC, run.requested_at DESC
+            `)
+            .all();
 
-    if (activeRuns.length === 0) {
+    const validRuns = rawActiveRuns.filter((r) => typeof r.model === "string" && r.model.trim());
+    let featuredAction = null;
+    if (validRuns.length > 0 && config?.showAction !== false) {
+      const featured = validRuns[0];
+      const latestItemRow = db
+        .prepare(`
+          SELECT json_object(
+            'type', i.type,
+            'status', i.status,
+            'toolName', json_extract(i.payload_json, '$.toolName'),
+            'title', json_extract(i.payload_json, '$.title')
+          ) AS latest_item
+          FROM orchestration_v2_projection_turn_items i
+          WHERE i.thread_id = ?
+            AND i.run_id = ?
+            AND i.type NOT IN ('user_message', 'checkpoint', 'notification', 'system_notice', 'handoff')
+          ORDER BY i.ordinal DESC
+          LIMIT 1
+        `)
+        .get(featured.thread_id, featured.run_id);
+      featuredAction = formatAction(latestItemRow?.latest_item);
+    }
+
+    const activeRuns = validRuns.map((run, index) => {
+      const info = resolveModelInfo(run.provider, run.model, run.model_options, catalog);
+      const startedAtMs = Date.parse(run.started_at || run.requested_at);
+      return {
+        provider: run.provider,
+        providerDisplayName: info.providerDisplayName,
+        providerVersion: info.providerVersion,
+        providerEmoji: info.providerEmoji,
+        modelSlug: run.model,
+        modelName: info.modelName,
+        effort: info.effort,
+        fastMode: info.fastMode,
+        ultracode: info.ultracode,
+        interactionMode: run.interaction_mode ?? null,
+        startedAtMs: Number.isFinite(startedAtMs) ? startedAtMs : Date.now(),
+        action: index === 0 ? featuredAction : null,
+        contextPct: config?.showContextUsage !== false ? getContextPct(run.context_usage) : null,
+      };
+    });
+
+    let subagentCount = 0;
+    if (t3Running && !options.forceIdle && validRuns.length > 0) {
+      const subagentRow = db
+        .prepare("SELECT COUNT(*) AS n FROM orchestration_v2_projection_subagents WHERE status = 'running'")
+        .get();
+      subagentCount = Number(subagentRow?.n ?? 0);
+    }
+
+    let lastCompleted = null;
+    if (t3Running && activeRuns.length === 0) {
       const latestCompleted = db
         .prepare(`
           SELECT
             run.provider,
             json_extract(run.payload_json, '$.modelSelection.model') AS model,
             json_extract(run.payload_json, '$.modelSelection.options') AS model_options,
-            run.completed_at,
-            thread.title AS thread_title,
-            json_extract(thread.payload_json, '$.branch') AS branch,
-            proj.title AS project_title
+            run.completed_at
           FROM orchestration_v2_projection_runs run
-          LEFT JOIN orchestration_v2_projection_threads thread ON thread.thread_id = run.thread_id
-          LEFT JOIN projection_projects proj ON proj.project_id = thread.project_id
           WHERE run.completed_at IS NOT NULL
           ORDER BY run.completed_at DESC
           LIMIT 1
         `)
         .get();
-      return buildIdleActivity(latestCompleted, todayStats, tokenStats, catalog, config);
+      if (latestCompleted?.model) {
+        const lastInfo = resolveModelInfo(
+          latestCompleted.provider,
+          latestCompleted.model,
+          latestCompleted.model_options,
+          catalog,
+        );
+        const completedAtMs = Date.parse(latestCompleted.completed_at || "");
+        lastCompleted = {
+          provider: latestCompleted.provider,
+          providerDisplayName: lastInfo.providerDisplayName,
+          modelSlug: latestCompleted.model,
+          modelName: lastInfo.modelName,
+          completedAtMs: Number.isFinite(completedAtMs) ? completedAtMs : null,
+        };
+      }
     }
 
-    idleFallbackStartMs = Date.now();
+    return {
+      version: 1,
+      host,
+      t3Running,
+      t3Version: catalog.t3Version,
+      activeRuns,
+      subagentCount,
+      runsToday,
+      threadsToday,
+      lastCompleted,
+      tokenStats,
+      updatedAt: new Date().toISOString(),
+    };
+  } finally {
+    db?.close();
+  }
+}
 
-    const active = activeRuns.find((r) => typeof r.model === "string" && r.model.trim()) ?? activeRuns[0];
-    if (!active || typeof active.model !== "string" || !active.model.trim()) {
+export function buildActivityFromSnapshots(localSnapshot, peerResults = [], peerCache = {}, config = {}) {
+  const localTokens = localSnapshot?.tokenStats ?? { todayKey: "", monthKey: "", today: 0, month: 0, all: 0 };
+  let totalToday = Number(localTokens.today) || 0;
+  let totalMonth = Number(localTokens.month) || 0;
+  let totalAll = Number(localTokens.all) || 0;
+
+  for (const pr of peerResults ?? []) {
+    if (pr?.peer?.includeTokenStats === false) continue;
+    const peerKey = pr?.peer?.name || pr?.peer?.url;
+    const src = pr?.online ? pr.snapshot?.tokenStats : peerCache?.[peerKey];
+    if (!src) continue;
+    totalAll += Number(src.all) || 0;
+    if (localTokens.monthKey && src.monthKey === localTokens.monthKey) {
+      totalMonth += Number(src.month) || 0;
+    }
+    if (localTokens.todayKey && src.todayKey === localTokens.todayKey) {
+      totalToday += Number(src.today) || 0;
+    }
+  }
+  const mergedTokens = { today: totalToday, month: totalMonth, all: totalAll };
+
+  const onlineT3Snaps = [];
+  if (localSnapshot?.t3Running) onlineT3Snaps.push(localSnapshot);
+  for (const pr of peerResults ?? []) {
+    if (pr?.online && pr.snapshot?.t3Running) {
+      onlineT3Snaps.push(pr.snapshot);
+    }
+  }
+  if (onlineT3Snaps.length === 0) return null;
+
+  const allActiveRuns = [];
+  let totalSubagents = 0;
+  let totalRunsToday = 0;
+  let totalThreadsToday = 0;
+
+  for (const snap of onlineT3Snaps) {
+    totalSubagents += Number(snap.subagentCount) || 0;
+    totalRunsToday += Number(snap.runsToday) || 0;
+    totalThreadsToday += Number(snap.threadsToday) || 0;
+    for (const run of snap.activeRuns ?? []) {
+      allActiveRuns.push({
+        ...run,
+        host: run.host || snap.host,
+      });
+    }
+  }
+  allActiveRuns.sort((a, b) => (Number(b.startedAtMs) || 0) - (Number(a.startedAtMs) || 0));
+
+  const t3Version = localSnapshot?.t3Version || onlineT3Snaps[0]?.t3Version || "Nightly";
+  const buttons = resolveButtons(config);
+
+  if (allActiveRuns.length === 0) {
+    if (config?.showIdle === false) return null;
+
+    let latestCompleted = null;
+    for (const snap of onlineT3Snaps) {
+      const candidate = snap.lastCompleted;
+      if (!candidate) continue;
+      if (!latestCompleted || (Number(candidate.completedAtMs) || 0) > (Number(latestCompleted.completedAtMs) || 0)) {
+        latestCompleted = candidate;
+      }
+    }
+
+    const completedMs = latestCompleted?.completedAtMs;
+    if (
+      Number.isFinite(completedMs) &&
+      typeof config?.idleTimeoutMinutes === "number" &&
+      config.idleTimeoutMinutes > 0 &&
+      Date.now() - completedMs > config.idleTimeoutMinutes * 60_000
+    ) {
       return null;
     }
 
-    const latestItemRow = db
-      .prepare(`
-        SELECT json_object(
-          'type', i.type,
-          'status', i.status,
-          'toolName', json_extract(i.payload_json, '$.toolName'),
-          'title', json_extract(i.payload_json, '$.title')
-        ) AS latest_item
-        FROM orchestration_v2_projection_turn_items i
-        WHERE i.thread_id = ?
-          AND i.run_id = ?
-          AND i.type NOT IN ('user_message', 'checkpoint', 'notification', 'system_notice', 'handoff')
-        ORDER BY i.ordinal DESC
-        LIMIT 1
-      `)
-      .get(active.thread_id, active.run_id);
+    const idleStartMs = Number.isFinite(completedMs) ? completedMs : idleFallbackStartMs;
+    const details = clampText(
+      latestCompleted ? `🌙 Standby · Last: ${latestCompleted.modelName}` : "🌙 Standby · Ready to build",
+    );
+    const state = clampText(
+      config?.showTokenStats !== false && mergedTokens.all > 0
+        ? formatTokenStatsLine(mergedTokens)
+        : `🔥 ${totalRunsToday} runs · ${totalThreadsToday} threads today`,
+    );
+    const onlineHostsBadge = onlineT3Snaps.length > 1 ? ` · 🖥️ ${onlineT3Snaps.length} online` : "";
+    const largeText = clampText(
+      `🌌 T3 Code ${t3Version} · Standby${onlineHostsBadge} · 🔥 ${totalRunsToday} runs today`,
+    );
 
-    const subagentRow = db
-      .prepare("SELECT COUNT(*) AS n FROM orchestration_v2_projection_subagents WHERE status = 'running'")
-      .get();
-    const subagentCount = Number(subagentRow?.n ?? 0);
-
-    const info = resolveModelInfo(active.provider, active.model, active.model_options, catalog);
-    const modelSummary = summarizeActiveModels(activeRuns, catalog);
-    const ctx = config.showContextUsage ? formatContext(active.context_usage) : null;
-    const projectLabel = formatProject(active.project_title, active.branch, config);
-    const runsToday = Number(todayStats?.runs_today ?? 0);
-    const actionLabel = config.showAction ? formatAction(latestItemRow?.latest_item) : null;
-
-    let details;
-    if (config.showAllActiveModels !== false && modelSummary.groups.length > 1 && modelSummary.modelsLine) {
-      details = clampText(modelSummary.modelsLine);
-    } else {
-      const countSuffix = modelSummary.groups[0]?.count > 1 ? ` ×${modelSummary.groups[0].count}` : "";
-      const detailParts = [`${info.providerEmoji} ${info.modelName}${countSuffix}`];
-      if (info.effort) {
-        detailParts.push(info.fastMode ? `${info.effort} ⚡Fast` : info.effort);
-      } else if (info.fastMode) {
-        detailParts.push("⚡Fast");
-      }
-      if (info.ultracode && !/ultracode/i.test(info.effort ?? "")) {
-        detailParts.push("Ultracode");
-      }
-      if (active.interaction_mode === "plan") {
-        detailParts.push("📐 Plan");
-      }
-      if (actionLabel) {
-        detailParts.push(actionLabel);
-      }
-      details = clampText(detailParts.join(" · "));
+    const assets = {
+      large_image: resolveLargeImage(config),
+      ...(largeText ? { large_text: largeText } : {}),
+    };
+    if (latestCompleted) {
+      assets.small_image = resolveSmallImage(latestCompleted.provider, latestCompleted.modelSlug, config);
+      const smallText = clampText(`💤 Idle · Last: ${latestCompleted.providerDisplayName}`);
+      if (smallText) assets.small_text = smallText;
     }
-
-    const parallelBadge =
-      config.showParallelCount && (activeRuns.length > 1 || subagentCount > 0)
-        ? `🤖 ${activeRuns.length} active${subagentCount > 0 ? ` (+${subagentCount} sub)` : ""}`
-        : null;
-
-    const stateParts = [];
-    if (projectLabel) {
-      stateParts.push(projectLabel);
-    }
-    if (config.showTokenStats !== false && tokenStats.all > 0) {
-      stateParts.push(formatTokenStatsLine(tokenStats));
-    } else {
-      if (actionLabel) stateParts.push(actionLabel);
-      if (parallelBadge) stateParts.push(parallelBadge);
-      stateParts.push(`🔥 ${runsToday} runs today`);
-    }
-    const state = clampText(stateParts.join(" · "));
-
-    const largeTextParts = [`🌌 T3 Code ${catalog.t3Version}`];
-    if (actionLabel) largeTextParts.push(actionLabel);
-    if (parallelBadge) {
-      largeTextParts.push(parallelBadge);
-    } else {
-      largeTextParts.push(`🔥 ${runsToday} runs today`);
-    }
-    const largeText = clampText(largeTextParts.join(" · "));
-
-    let smallText;
-    if (modelSummary.providerNames.length > 1) {
-      const smallParts = [
-        `✨ ${modelSummary.providerNames.join(" + ")}`,
-        `${modelSummary.groups.length} models`,
-      ];
-      if (ctx) smallParts.push(`${ctx.shortBadge} ctx`);
-      smallText = clampText(smallParts.join(" · "));
-    } else {
-      const smallParts = [
-        `✨ ${info.providerDisplayName}${info.providerVersion ? ` v${info.providerVersion}` : ""}`,
-        `${info.modelName}${info.effort ? ` [${info.effort}]` : ""}`,
-      ];
-      if (ctx) smallParts.push(`${ctx.shortBadge} ctx`);
-      smallText = clampText(smallParts.join(" · "));
-    }
-
-    const startedMs = Date.parse(active.started_at || active.requested_at);
-    const buttons = resolveButtons(config);
 
     return {
       type: 0,
       ...(details ? { details } : {}),
       ...(state ? { state } : {}),
-      ...(Number.isFinite(startedMs) ? { timestamps: { start: Math.floor(startedMs / 1_000) } } : {}),
-      assets: {
-        large_image: resolveLargeImage(config),
-        ...(largeText ? { large_text: largeText } : {}),
-        small_image: resolveSmallImage(active.provider, active.model, config),
-        ...(smallText ? { small_text: smallText } : {}),
-      },
+      timestamps: { start: Math.floor(idleStartMs / 1_000) },
+      assets,
       ...(buttons ? { buttons } : {}),
       instance: false,
     };
-  } finally {
-    db.close();
   }
+
+  idleFallbackStartMs = Date.now();
+
+  const featured = allActiveRuns[0];
+  const modelSummary = summarizeActiveModels(allActiveRuns, { providers: {} });
+  const activeHosts = [...new Set(allActiveRuns.map((r) => r.host).filter(Boolean))];
+  const actionLabel = config?.showAction !== false && featured.action ? featured.action : null;
+
+  let details;
+  if (config?.showAllActiveModels !== false && modelSummary.groups.length > 1 && modelSummary.modelsLine) {
+    details = clampText(modelSummary.modelsLine);
+  } else {
+    const countSuffix = modelSummary.groups[0]?.count > 1 ? ` ×${modelSummary.groups[0].count}` : "";
+    const emoji = featured.providerEmoji || PROVIDER_EMOJIS[featured.provider] || "🤖";
+    const detailParts = [`${emoji} ${featured.modelName}${countSuffix}`];
+    if (featured.effort) {
+      detailParts.push(featured.fastMode ? `${featured.effort} ⚡Fast` : featured.effort);
+    } else if (featured.fastMode) {
+      detailParts.push("⚡Fast");
+    }
+    if (featured.ultracode && !/ultracode/i.test(featured.effort ?? "")) {
+      detailParts.push("Ultracode");
+    }
+    if (featured.interactionMode === "plan") {
+      detailParts.push("📐 Plan");
+    }
+    if (actionLabel) {
+      detailParts.push(actionLabel);
+    }
+    details = clampText(detailParts.join(" · "));
+  }
+
+  const parallelBadge =
+    config?.showParallelCount !== false && (allActiveRuns.length > 1 || totalSubagents > 0)
+      ? `🤖 ${allActiveRuns.length} active${totalSubagents > 0 ? ` (+${totalSubagents} sub)` : ""}`
+      : null;
+
+  const stateParts = [];
+  if (config?.showTokenStats !== false && mergedTokens.all > 0) {
+    stateParts.push(formatTokenStatsLine(mergedTokens));
+  } else {
+    if (actionLabel) stateParts.push(actionLabel);
+    if (parallelBadge) stateParts.push(parallelBadge);
+    stateParts.push(`🔥 ${totalRunsToday} runs today`);
+  }
+  const state = clampText(stateParts.join(" · "));
+
+  const largeTextParts = [`🌌 T3 Code ${t3Version}`];
+  if (actionLabel) largeTextParts.push(actionLabel);
+  if (parallelBadge) largeTextParts.push(parallelBadge);
+  if (activeHosts.length > 1) {
+    largeTextParts.push(`🖥️ ${activeHosts.length} hosts`);
+  } else if (activeHosts.length === 1 && activeHosts[0] !== localSnapshot?.host) {
+    largeTextParts.push(`🖥️ ${activeHosts[0]}`);
+  } else if (!parallelBadge) {
+    largeTextParts.push(`🔥 ${totalRunsToday} runs today`);
+  }
+  const largeText = clampText(largeTextParts.join(" · "));
+
+  const ctxBadge =
+    config?.showContextUsage !== false && Number.isFinite(featured.contextPct)
+      ? `📊 ${featured.contextPct}% ctx`
+      : null;
+  let smallText;
+  if (modelSummary.providerNames.length > 1) {
+    const smallParts = [`✨ ${modelSummary.providerNames.join(" + ")}`, `${modelSummary.groups.length} models`];
+    if (ctxBadge) smallParts.push(ctxBadge);
+    smallText = clampText(smallParts.join(" · "));
+  } else {
+    const pName =
+      featured.providerDisplayName ?? PROVIDER_NAMES[featured.provider] ?? capitalize(featured.provider || "Agent");
+    const smallParts = [
+      `✨ ${pName}${featured.providerVersion ? ` v${featured.providerVersion}` : ""}`,
+      `${featured.modelName}${featured.effort ? ` [${featured.effort}]` : ""}`,
+    ];
+    if (ctxBadge) smallParts.push(ctxBadge);
+    smallText = clampText(smallParts.join(" · "));
+  }
+
+  return {
+    type: 0,
+    ...(details ? { details } : {}),
+    ...(state ? { state } : {}),
+    ...(Number.isFinite(featured.startedAtMs)
+      ? { timestamps: { start: Math.floor(featured.startedAtMs / 1_000) } }
+      : {}),
+    assets: {
+      large_image: resolveLargeImage(config),
+      ...(largeText ? { large_text: largeText } : {}),
+      small_image: resolveSmallImage(featured.provider, featured.modelSlug, config),
+      ...(smallText ? { small_text: smallText } : {}),
+    },
+    ...(buttons ? { buttons } : {}),
+    instance: false,
+  };
+}
+
+export function readActivity(config = loadConfig(), options = {}) {
+  const localSnapshot = readLocalSnapshot(config, {
+    ...options,
+    forceT3Running: options.forceT3Running ?? true,
+  });
+  return buildActivityFromSnapshots(localSnapshot, [], {}, config);
+}
+
+export function isTailnetOrLoopback(remoteAddress) {
+  if (typeof remoteAddress !== "string" || !remoteAddress) return false;
+  let addr = remoteAddress.trim().toLowerCase();
+  if (addr.startsWith("::ffff:")) addr = addr.slice(7);
+  const zoneIdx = addr.indexOf("%");
+  if (zoneIdx !== -1) addr = addr.slice(0, zoneIdx);
+
+  if (addr === "::1" || addr === "127.0.0.1" || addr.startsWith("127.")) return true;
+  if (addr.startsWith("fd7a:115c:a1e0:")) return true;
+
+  const ipv4 = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(addr);
+  if (!ipv4) return false;
+  const o1 = Number(ipv4[1]);
+  const o2 = Number(ipv4[2]);
+  const o3 = Number(ipv4[3]);
+  const o4 = Number(ipv4[4]);
+  if (o1 > 255 || o2 > 255 || o3 > 255 || o4 > 255) return false;
+  return o1 === 100 && o2 >= 64 && o2 <= 127;
+}
+
+function tokensMatch(provided, expected) {
+  if (typeof provided !== "string" || typeof expected !== "string") return false;
+  if (!provided || !expected) return false;
+  const a = Buffer.from(provided, "utf8");
+  const b = Buffer.from(expected, "utf8");
+  if (a.byteLength !== b.byteLength) return false;
+  return timingSafeEqual(a, b);
+}
+
+let peerHttpServer = null;
+let peerHttpBindKey = null;
+let activePeerServerPort = null;
+let latestLocalSnapshot = null;
+let latestLocalConfig = null;
+
+function stopPeerServer() {
+  if (peerHttpServer) {
+    try {
+      peerHttpServer.close();
+    } catch {}
+    peerHttpServer = null;
+  }
+  peerHttpBindKey = null;
+  activePeerServerPort = null;
+}
+
+function syncPeerServer(config) {
+  const ps = config?.peerServer;
+  const enabled = ps?.enabled === true && typeof ps?.token === "string" && ps.token.trim().length > 0;
+  if (!enabled) {
+    stopPeerServer();
+    return;
+  }
+  const host = typeof ps.host === "string" && ps.host.trim() ? ps.host.trim() : "0.0.0.0";
+  const port = Number.isInteger(ps.port) && ps.port > 0 && ps.port <= 65535 ? ps.port : 37731;
+  const key = `${host}:${port}`;
+  if (peerHttpServer && peerHttpBindKey === key) return;
+
+  stopPeerServer();
+  const server = createHttpServer((req, res) => {
+    const curConfig = latestLocalConfig ?? loadConfig();
+    const curPs = curConfig.peerServer ?? {};
+    const urlPath = (req.url || "/").split("?")[0];
+    if (req.method !== "GET" || urlPath !== "/status") {
+      res.writeHead(404, { "content-type": "application/json", "cache-control": "no-store" });
+      res.end('{"error":"not_found"}\n');
+      return;
+    }
+    if (curPs.allowTailnetOnly !== false && !isTailnetOrLoopback(req.socket?.remoteAddress)) {
+      res.writeHead(403, { "content-type": "application/json", "cache-control": "no-store" });
+      res.end('{"error":"forbidden"}\n');
+      return;
+    }
+    const auth = req.headers.authorization || "";
+    const bearer = auth.startsWith("Bearer ") ? auth.slice(7).trim() : "";
+    if (!tokensMatch(bearer, String(curPs.token || "").trim())) {
+      res.writeHead(401, { "content-type": "application/json", "cache-control": "no-store" });
+      res.end('{"error":"unauthorized"}\n');
+      return;
+    }
+    const stale =
+      !latestLocalSnapshot ||
+      !Number.isFinite(Date.parse(latestLocalSnapshot.updatedAt || "")) ||
+      Date.now() - Date.parse(latestLocalSnapshot.updatedAt) > INTERVAL_MS;
+    if (stale) {
+      latestLocalSnapshot = readLocalSnapshot(curConfig);
+    }
+    res.writeHead(200, { "content-type": "application/json", "cache-control": "no-store" });
+    res.end(JSON.stringify(latestLocalSnapshot) + "\n");
+  });
+
+  server.on("error", () => {
+    activePeerServerPort = null;
+  });
+
+  server.listen(port, host, () => {
+    activePeerServerPort = port;
+  });
+  peerHttpServer = server;
+  peerHttpBindKey = key;
+}
+
+let inMemoryPeerCache = null;
+
+function loadPeerCache() {
+  if (inMemoryPeerCache) return inMemoryPeerCache;
+  const loaded = readJsonSafe(PEER_CACHE_PATH);
+  inMemoryPeerCache = loaded && typeof loaded === "object" && !Array.isArray(loaded) ? loaded : {};
+  return inMemoryPeerCache;
+}
+
+function savePeerCacheIfChanged(cache, dirty) {
+  if (!dirty) return;
+  try {
+    writeFileSync(PEER_CACHE_PATH, JSON.stringify(cache, null, 2) + "\n");
+  } catch {
+    // Ignore disk cache write errors.
+  }
+}
+
+async function fetchPeers(config) {
+  const peers = Array.isArray(config?.peers) ? config.peers : [];
+  if (peers.length === 0) return [];
+
+  const results = await Promise.all(
+    peers.map(async (peer) => {
+      if (!peer || typeof peer.url !== "string" || !/^https?:\/\//i.test(peer.url.trim())) {
+        return { peer, online: false, snapshot: null };
+      }
+      try {
+        const headers = {};
+        if (typeof peer.token === "string" && peer.token.trim()) {
+          headers.Authorization = `Bearer ${peer.token.trim()}`;
+        }
+        const res = await fetch(peer.url.trim(), {
+          headers,
+          signal: AbortSignal.timeout(PEER_FETCH_TIMEOUT_MS),
+        });
+        if (!res.ok) return { peer, online: false, snapshot: null };
+        const snapshot = await res.json();
+        if (!snapshot || snapshot.version !== 1) return { peer, online: false, snapshot: null };
+        return { peer, online: true, snapshot };
+      } catch {
+        return { peer, online: false, snapshot: null };
+      }
+    }),
+  );
+
+  const cache = loadPeerCache();
+  let dirty = false;
+  for (const r of results) {
+    if (!r.online || !r.snapshot?.tokenStats) continue;
+    const key = r.peer.name || r.peer.url;
+    const ts = r.snapshot.tokenStats;
+    const prev = cache[key];
+    if (
+      !prev ||
+      prev.todayKey !== ts.todayKey ||
+      prev.monthKey !== ts.monthKey ||
+      prev.today !== ts.today ||
+      prev.month !== ts.month ||
+      prev.all !== ts.all
+    ) {
+      cache[key] = {
+        todayKey: ts.todayKey,
+        monthKey: ts.monthKey,
+        today: ts.today,
+        month: ts.month,
+        all: ts.all,
+        updatedAt: r.snapshot.updatedAt || new Date().toISOString(),
+      };
+      dirty = true;
+    }
+  }
+  savePeerCacheIfChanged(cache, dirty);
+  return results;
 }
 
 function frame(opcode, message) {
@@ -1057,6 +1395,7 @@ function discordIpcCandidates() {
   const rawDirs = [
     process.env.XDG_RUNTIME_DIR,
     process.env.TMPDIR,
+    tmpdir(),
     process.env.TMP,
     process.env.TEMP,
     "/tmp",
@@ -1155,7 +1494,12 @@ let lastStatus;
 
 function status(state, extra = {}) {
   const normalized = typeof extra === "string" ? { details: extra } : extra;
-  const payload = { state, ...normalized, pid: process.pid };
+  const payload = {
+    state,
+    ...normalized,
+    ...(activePeerServerPort !== null ? { peerServerPort: activePeerServerPort } : {}),
+    pid: process.pid,
+  };
   const current = JSON.stringify(payload);
   if (current === lastStatus) return;
   writeFileSync(STATUS_PATH, JSON.stringify({ ...payload, updatedAt: new Date() }, null, 2) + "\n");
@@ -1174,16 +1518,17 @@ function resetSocketState(error) {
 
 function activityResponse(message) {
   if (!pending || message.nonce !== pending.nonce) return;
-  const { activity, reason } = pending;
+  const { activity, reason, peersOnline } = pending;
   pending = undefined;
   if (message.evt === "ERROR") {
-    status("discord-error", { details: message.data?.message ?? "SET_ACTIVITY rejected" });
+    status("discord-error", { details: message.data?.message ?? "SET_ACTIVITY rejected", peersOnline });
     return;
   }
   sent = JSON.stringify(activity);
   if (!activity) {
     status(reason === "disabled" ? "disabled" : "idle", {
       details: reason === "disabled" ? "Presence disabled" : "Discord activity cleared",
+      peersOnline,
     });
     return;
   }
@@ -1192,10 +1537,11 @@ function activityResponse(message) {
     activityState: activity.state,
     largeImageResolved: message.data?.assets?.large_image,
     smallImageResolved: message.data?.assets?.small_image,
+    peersOnline,
   });
 }
 
-function updateActivity(activity, reason = "update") {
+function updateActivity(activity, reason = "update", peersOnline = []) {
   if (socket?.destroyed || !socket) return;
   if (pending && Date.now() - pending.at > 15_000) {
     socket.destroy();
@@ -1203,7 +1549,7 @@ function updateActivity(activity, reason = "update") {
   }
   if (pending || JSON.stringify(activity) === sent) return;
   const nonce = randomUUID();
-  pending = { nonce, activity, reason, at: Date.now() };
+  pending = { nonce, activity, reason, peersOnline, at: Date.now() };
   socket.write(frame(1, { cmd: "SET_ACTIVITY", nonce, args: { pid: process.pid, activity } }));
 }
 
@@ -1213,10 +1559,13 @@ let consecutiveNotRunning = 0;
 async function tick() {
   try {
     const config = loadConfig();
+    latestLocalConfig = config;
+    syncPeerServer(config);
+
     if (config.enabled !== true) {
       consecutiveErrors = 0;
       consecutiveNotRunning = 0;
-      updateActivity(null, "disabled");
+      updateActivity(null, "disabled", []);
       if (sent === "null" || !socket || socket.destroyed) status("disabled");
       return;
     }
@@ -1225,18 +1574,24 @@ async function tick() {
       socket?.destroy();
     }
 
-    let activity;
-    if (isT3Running()) {
+    let localRunning = isT3Running();
+    if (localRunning) {
       consecutiveNotRunning = 0;
-      activity = readActivity(config);
     } else {
       consecutiveNotRunning += 1;
-      if (consecutiveNotRunning < 2) {
-        consecutiveErrors = 0;
-        return;
+      if (consecutiveNotRunning < 2 && latestLocalSnapshot?.t3Running) {
+        localRunning = true;
       }
-      activity = null;
     }
+
+    const localSnapshot = readLocalSnapshot(config, { forceT3Running: localRunning });
+    latestLocalSnapshot = localSnapshot;
+
+    const peerResults = await fetchPeers(config);
+    const peersOnline = peerResults
+      .filter((r) => r.online)
+      .map((r) => r.snapshot?.host || r.peer?.name || r.peer?.url);
+    const activity = buildActivityFromSnapshots(localSnapshot, peerResults, loadPeerCache(), config);
 
     if ((!socket || socket.destroyed) && activity) {
       sent = undefined;
@@ -1244,8 +1599,8 @@ async function tick() {
       socket = await connectDiscord(config.applicationId, activityResponse, resetSocketState);
       connectedApp = config.applicationId;
     }
-    updateActivity(activity);
-    if ((!socket || socket.destroyed) && !activity) status("idle");
+    updateActivity(activity, "update", peersOnline);
+    if ((!socket || socket.destroyed) && !activity) status("idle", { peersOnline });
     consecutiveErrors = 0;
   } catch (error) {
     consecutiveErrors += 1;
@@ -1320,6 +1675,17 @@ function isMainEntry() {
   }
 }
 
+async function runCliCheck(forceIdle) {
+  const config = loadConfig();
+  const localSnapshot = readLocalSnapshot(config, {
+    forceIdle,
+    forceT3Running: forceIdle ? true : isT3Running(),
+  });
+  const peerResults = forceIdle ? [] : await fetchPeers(config);
+  const activity = buildActivityFromSnapshots(localSnapshot, peerResults, loadPeerCache(), config);
+  console.log(JSON.stringify(activity, null, 2));
+}
+
 if (isMainEntry()) {
   process.on("uncaughtException", (error) => {
     try {
@@ -1335,9 +1701,9 @@ if (isMainEntry()) {
   });
 
   if (process.argv.includes("--check")) {
-    console.log(JSON.stringify(readActivity(loadConfig()), null, 2));
+    await runCliCheck(false);
   } else if (process.argv.includes("--check-idle")) {
-    console.log(JSON.stringify(readActivity(loadConfig(), { forceIdle: true }), null, 2));
+    await runCliCheck(true);
   } else {
     startDaemon();
   }
