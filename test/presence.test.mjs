@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
+  buildActivityFromSnapshots,
   clampText,
   formatAction,
   formatCompactTokens,
@@ -8,6 +9,7 @@ import {
   formatModelSlugFallback,
   formatProject,
   formatTokenStatsLine,
+  isTailnetOrLoopback,
   resolveLargeImage,
   resolveSmallImage,
   summarizeActiveModels,
@@ -157,4 +159,151 @@ test("resolveLargeImage and resolveSmallImage handle themes, overrides, and mode
     resolveSmallImage("codex", "gpt-6.2-sol", { providerIcons: { codex: "https://example.com/codex.png" } }),
     "https://example.com/codex.png",
   );
+});
+
+test("isTailnetOrLoopback allows loopback and Tailscale CGNAT/IPv6 ranges only", () => {
+  assert.equal(isTailnetOrLoopback("127.0.0.1"), true);
+  assert.equal(isTailnetOrLoopback("::1"), true);
+  assert.equal(isTailnetOrLoopback("::ffff:127.0.0.1"), true);
+  assert.equal(isTailnetOrLoopback("100.65.77.80"), true);
+  assert.equal(isTailnetOrLoopback("::ffff:100.68.125.9"), true);
+  assert.equal(isTailnetOrLoopback("fd7a:115c:a1e0::1"), true);
+
+  assert.equal(isTailnetOrLoopback("192.168.1.5"), false);
+  assert.equal(isTailnetOrLoopback("8.8.8.8"), false);
+  assert.equal(isTailnetOrLoopback("100.63.255.255"), false);
+  assert.equal(isTailnetOrLoopback("100.128.0.1"), false);
+  assert.equal(isTailnetOrLoopback(""), false);
+});
+
+test("buildActivityFromSnapshots merges remote active runs and token stats across hosts", () => {
+  const baseConfig = {
+    iconTheme: "nightly",
+    showAllActiveModels: true,
+    showTokenStats: true,
+    showAction: true,
+    showContextUsage: true,
+    showParallelCount: true,
+    showIdle: true,
+    idleTimeoutMinutes: 30,
+    showButtons: true,
+    buttons: [{ label: "🌌 T3 Code", url: "https://t3.codes" }],
+  };
+
+  const localIdle = {
+    version: 1,
+    host: "PC",
+    t3Running: true,
+    t3Version: "v0.1.14 Nightly",
+    activeRuns: [],
+    subagentCount: 0,
+    runsToday: 4,
+    threadsToday: 2,
+    lastCompleted: {
+      provider: "codex",
+      providerDisplayName: "Codex",
+      modelSlug: "gpt-6.2-sol",
+      modelName: "GPT-6.2-Sol",
+      completedAtMs: Date.now() - 60_000,
+    },
+    tokenStats: { todayKey: "2026-12-06", monthKey: "2026-12", today: 100_000_000, month: 1_000_000_000, all: 10_000_000_000 },
+  };
+
+  const remoteActive = {
+    version: 1,
+    host: "Mac",
+    t3Running: true,
+    t3Version: "v0.1.14 Nightly",
+    activeRuns: [
+      {
+        provider: "claudeAgent",
+        providerDisplayName: "Claude",
+        providerVersion: "2.1.337",
+        providerEmoji: "✴️",
+        modelSlug: "claude-opus-5-5",
+        modelName: "Claude Opus 5.5",
+        effort: "High",
+        fastMode: false,
+        ultracode: false,
+        interactionMode: "default",
+        startedAtMs: 1_796_494_000_000,
+        action: "✏️ Editing code",
+        contextPct: 22,
+      },
+    ],
+    subagentCount: 1,
+    runsToday: 3,
+    threadsToday: 1,
+    lastCompleted: null,
+    tokenStats: { todayKey: "2026-12-06", monthKey: "2026-12", today: 50_000_000, month: 500_000_000, all: 2_000_000_000 },
+  };
+
+  // 1. Local idle + remote active => shows remote model, 🖥️ Mac, and summed tokens
+  const onlyRemoteActive = buildActivityFromSnapshots(
+    localIdle,
+    [{ peer: { name: "Mac", includeTokenStats: true }, online: true, snapshot: remoteActive }],
+    {},
+    baseConfig,
+  );
+  assert.equal(onlyRemoteActive.details, "✴️ Claude Opus 5.5 · High · ✏️ Editing code");
+  assert.equal(onlyRemoteActive.state, "🔥 Today 150M · 📆 Month 1.50B · ✨ All 12.0B");
+  assert.match(onlyRemoteActive.assets.large_text, /🖥️ Mac/);
+
+  // 2. Both local & remote active => merges models from both hosts and shows 🖥️ 2 hosts
+  const localActive = {
+    ...localIdle,
+    activeRuns: [
+      {
+        provider: "antigravity",
+        providerDisplayName: "Antigravity",
+        providerVersion: "1.5.22",
+        providerEmoji: "🌌",
+        modelSlug: "gemini-4-neon",
+        modelName: "Gemini 4 Neon",
+        effort: "High",
+        fastMode: false,
+        ultracode: false,
+        interactionMode: "default",
+        startedAtMs: 1_796_494_100_000,
+        action: "💻 Running command",
+        contextPct: 18,
+      },
+    ],
+  };
+  const bothActive = buildActivityFromSnapshots(
+    localActive,
+    [{ peer: { name: "Mac", includeTokenStats: true }, online: true, snapshot: remoteActive }],
+    {},
+    baseConfig,
+  );
+  assert.equal(bothActive.details, "🌌 Gemini 4 Neon · ✴️ Claude Opus 5.5");
+  assert.equal(bothActive.state, "🔥 Today 150M · 📆 Month 1.50B · ✨ All 12.0B");
+  assert.match(bothActive.assets.large_text, /🖥️ 2 hosts/);
+
+  // 3. Remote offline => excludes remote activeRuns, keeps cached all/month tokens, ignores stale todayKey
+  const withOfflineCache = buildActivityFromSnapshots(
+    localIdle,
+    [{ peer: { name: "Mac", includeTokenStats: true }, online: false, snapshot: null }],
+    {
+      Mac: {
+        todayKey: "2026-12-05",
+        monthKey: "2026-12",
+        today: 99_000_000,
+        month: 500_000_000,
+        all: 2_000_000_000,
+      },
+    },
+    baseConfig,
+  );
+  assert.equal(withOfflineCache.details, "🌙 Standby · Last: GPT-6.2-Sol");
+  assert.equal(withOfflineCache.state, "🔥 Today 100M · 📆 Month 1.50B · ✨ All 12.0B");
+
+  // 4. Both machines closed => returns null
+  const bothClosed = buildActivityFromSnapshots(
+    { ...localIdle, t3Running: false },
+    [{ peer: { name: "Mac", includeTokenStats: true }, online: true, snapshot: { ...remoteActive, t3Running: false, activeRuns: [] } }],
+    {},
+    baseConfig,
+  );
+  assert.equal(bothClosed, null);
 });
