@@ -4,7 +4,7 @@
   "description": "Zero-dependency Discord Rich Presence daemon for T3 Code showing all active AI models and Today / Month / All-Time token usage.",
   "type": "module",
   "private": false,
-  "license": "MIT",
+  "license": "SEE LICENSE IN LICENSE",
   "engines": {
     "node": ">=22.5.0"
   },

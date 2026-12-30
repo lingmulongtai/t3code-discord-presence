@@ -183,4 +183,4 @@ npm run check:idle
 
 ## License
 
-[MIT](./LICENSE)
+[MITNC-1.1](./LICENSE)
