@@ -79,6 +79,12 @@ EOF
 
 DOMAIN="gui/$(id -u)"
 launchctl bootout "$DOMAIN/$PLIST_LABEL" >/dev/null 2>&1 || true
+for _ in 1 2 3 4 5 6 7 8 9 10; do
+  if ! launchctl print "$DOMAIN/$PLIST_LABEL" >/dev/null 2>&1; then
+    break
+  fi
+  sleep 0.2
+done
 launchctl bootstrap "$DOMAIN" "$PLIST_PATH"
 
 echo "Installed to: $INSTALL_DIR"
