@@ -8,20 +8,20 @@ Zero-dependency Discord Rich Presence daemon for [T3 Code](https://t3.codes). Di
 
 ```text
 Playing T3 Code
-🌌 Orchestrator (Neon) · Gemini 4 Neon ×5 · ⚡ GPT-6.2-Sol
-🔥 Today 231M · 📆 Month 2.57B · ✨ All 36.4B
+Orchestrator (Neon) · Gemini 4 Neon ×5 · GPT-6.2-Sol
+Tokens: Today 231M · Month 2.57B · All 36.4B
 [00:42 elapsed]
 ```
 
-* Hovering large icon: `🌌 T3 Code v0.1.14 Nightly · 💻 Running command · 🤖 7 active (+5 sub)`
-* Hovering small badge: `✨ Antigravity + Codex · 3 models · 📊 25% ctx`
+* Hovering large icon: `T3 Code v0.1.19 Nightly · Running command · 7 active (+5 sub) · 2 hosts`
+* Hovering small badge: `Antigravity + Codex · 3 models · 25% context`
 
 **Standby (when T3 Code is open with no running turns):**
 
 ```text
 Playing T3 Code
-🌙 Standby · Last: Orchestrator (Neon)
-🔥 Today 231M · 📆 Month 2.57B · ✨ All 36.4B
+Standby · Last: Orchestrator (Neon)
+Tokens: Today 231M · Month 2.57B · All 36.4B
 ```
 
 ## Features
@@ -111,12 +111,12 @@ Edit `settings.json` (changes apply automatically on the next 5-second tick with
 | `applicationId` | `string` | `""` | Discord Application ID (17–20 digits). |
 | `iconTheme` | `"nightly" \| "black" \| "blueprint"` | `"nightly"` | T3 Code large icon style. |
 | `largeImageUrl` | `string` | *(optional)* | Custom HTTPS PNG URL overriding `iconTheme`. |
-| `brandName` | `string` | `"🌌 T3 Code"` | Custom brand prefix for the large icon hover tooltip (`large_text`). |
+| `brandName` | `string` | `"T3 Code"` | Custom brand prefix for the large icon hover tooltip (`large_text`). |
 | `showVersion` | `boolean` | `true` (`false` if `brandName` set) | Append the T3 Code server version after `brandName` in `large_text`. |
 | `providerIcons` | `Record<string, string>` | *(optional)* | Map of provider ID to custom HTTPS PNG URL. |
 | `showAllActiveModels` | `boolean` | `true` | Show every active model when multiple runs are active. |
 | `showTokenStats` | `boolean` | `true` | Show Today / Month / All-Time token counts. |
-| `showAction` | `boolean` | `true` | Show live agent action (e.g. `💻 Running command`). |
+| `showAction` | `boolean` | `true` | Show live agent action (e.g. `Running command`). |
 | `showContextUsage` | `boolean` | `true` | Show context window percentage in the provider tooltip. |
 | `showParallelCount` | `boolean` | `true` | Show active run + subagent counts in the large icon tooltip. |
 | `showProject` | `boolean` | `false` | Include project folder name (disabled for privacy). |
