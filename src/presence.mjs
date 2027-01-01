@@ -363,6 +363,17 @@ export function resolveLargeImage(config) {
   return THEME_ICONS[config?.iconTheme] ?? THEME_ICONS.nightly;
 }
 
+export function resolveBrandHeader(config, t3Version) {
+  const customBrand =
+    typeof config?.brandName === "string" && config.brandName.trim()
+      ? config.brandName.trim()
+      : null;
+  const prefix = customBrand ?? "🌌 T3 Code";
+  const includeVersion =
+    typeof config?.showVersion === "boolean" ? config.showVersion : !customBrand;
+  return includeVersion && t3Version ? `${prefix} ${t3Version}` : prefix;
+}
+
 export function resolveSmallImage(providerId, modelSlug, config) {
   if (config?.providerIcons && typeof config.providerIcons[providerId] === "string") {
     const custom = config.providerIcons[providerId].trim();
@@ -1033,6 +1044,7 @@ export function buildActivityFromSnapshots(localSnapshot, peerResults = [], peer
   allActiveRuns.sort((a, b) => (Number(b.startedAtMs) || 0) - (Number(a.startedAtMs) || 0));
 
   const t3Version = localSnapshot?.t3Version || onlineT3Snaps[0]?.t3Version || "Nightly";
+  const brandHeader = resolveBrandHeader(config, t3Version);
   const buttons = resolveButtons(config);
 
   if (allActiveRuns.length === 0) {
@@ -1068,7 +1080,7 @@ export function buildActivityFromSnapshots(localSnapshot, peerResults = [], peer
     );
     const onlineHostsBadge = onlineT3Snaps.length > 1 ? ` · 🖥️ ${onlineT3Snaps.length} online` : "";
     const largeText = clampText(
-      `🌌 T3 Code ${t3Version} · Standby${onlineHostsBadge} · 🔥 ${totalRunsToday} runs today`,
+      `${brandHeader} · Standby${onlineHostsBadge} · 🔥 ${totalRunsToday} runs today`,
     );
 
     const assets = {
@@ -1138,7 +1150,7 @@ export function buildActivityFromSnapshots(localSnapshot, peerResults = [], peer
   }
   const state = clampText(stateParts.join(" · "));
 
-  const largeTextParts = [`🌌 T3 Code ${t3Version}`];
+  const largeTextParts = [brandHeader];
   if (actionLabel) largeTextParts.push(actionLabel);
   if (parallelBadge) largeTextParts.push(parallelBadge);
   if (activeHosts.length > 1) {
