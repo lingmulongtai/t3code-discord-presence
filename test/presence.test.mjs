@@ -10,6 +10,7 @@ import {
   formatProject,
   formatTokenStatsLine,
   isTailnetOrLoopback,
+  resolveBrandHeader,
   resolveLargeImage,
   resolveSmallImage,
   summarizeActiveModels,
@@ -306,4 +307,69 @@ test("buildActivityFromSnapshots merges remote active runs and token stats acros
     baseConfig,
   );
   assert.equal(bothClosed, null);
+});
+
+test("resolveBrandHeader and buildActivityFromSnapshots support custom branding in large_text", () => {
+  assert.equal(resolveBrandHeader({}, "v0.1.19 Nightly"), "🌌 T3 Code v0.1.19 Nightly");
+  assert.equal(resolveBrandHeader({ showVersion: false }, "v0.1.19 Nightly"), "🌌 T3 Code");
+  assert.equal(resolveBrandHeader({ brandName: "MyApp" }, "v0.1.19 Nightly"), "MyApp");
+  assert.equal(
+    resolveBrandHeader({ brandName: "MyApp", showVersion: true }, "v0.1.19 Nightly"),
+    "MyApp v0.1.19 Nightly",
+  );
+  assert.equal(resolveBrandHeader({ brandName: "   " }, "v0.1.19 Nightly"), "🌌 T3 Code v0.1.19 Nightly");
+
+  const customConfig = {
+    brandName: "MyApp",
+    largeImageUrl: "https://example.com/myapp.png",
+    showAllActiveModels: true,
+    showTokenStats: true,
+    showAction: true,
+    showContextUsage: true,
+    showParallelCount: true,
+    showIdle: true,
+    idleTimeoutMinutes: 30,
+    showButtons: true,
+    buttons: [{ label: "MyApp", url: "https://example.com" }],
+  };
+
+  const idleSnapshot = {
+    version: 1,
+    host: "Mac",
+    t3Running: true,
+    t3Version: "v0.1.19 Nightly",
+    activeRuns: [],
+    subagentCount: 0,
+    runsToday: 5,
+    threadsToday: 2,
+    lastCompleted: null,
+    tokenStats: { todayKey: "2027-01-02", monthKey: "2027-01", today: 1_000_000, month: 5_000_000, all: 10_000_000 },
+  };
+  const idleActivity = buildActivityFromSnapshots(idleSnapshot, [], {}, customConfig);
+  assert.equal(idleActivity.assets.large_image, "https://example.com/myapp.png");
+  assert.equal(idleActivity.assets.large_text, "MyApp · Standby · 🔥 5 runs today");
+
+  const activeSnapshot = {
+    ...idleSnapshot,
+    activeRuns: [
+      {
+        provider: "antigravity",
+        providerDisplayName: "Antigravity",
+        providerVersion: "1.5.22",
+        providerEmoji: "🌌",
+        modelSlug: "gemini-4-neon",
+        modelName: "Gemini Neon",
+        effort: "High",
+        fastMode: false,
+        ultracode: false,
+        interactionMode: "default",
+        startedAtMs: 1_796_494_100_000,
+        action: "✏️ Editing code",
+        contextPct: 12,
+      },
+    ],
+  };
+  const activeActivity = buildActivityFromSnapshots(activeSnapshot, [], {}, customConfig);
+  assert.equal(activeActivity.assets.large_image, "https://example.com/myapp.png");
+  assert.equal(activeActivity.assets.large_text, "MyApp · ✏️ Editing code · 🔥 5 runs today");
 });
