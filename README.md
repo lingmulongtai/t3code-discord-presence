@@ -111,6 +111,8 @@ Edit `settings.json` (changes apply automatically on the next 5-second tick with
 | `applicationId` | `string` | `""` | Discord Application ID (17–20 digits). |
 | `iconTheme` | `"nightly" \| "black" \| "blueprint"` | `"nightly"` | T3 Code large icon style. |
 | `largeImageUrl` | `string` | *(optional)* | Custom HTTPS PNG URL overriding `iconTheme`. |
+| `brandName` | `string` | `"🌌 T3 Code"` | Custom brand prefix for the large icon hover tooltip (`large_text`). |
+| `showVersion` | `boolean` | `true` (`false` if `brandName` set) | Append the T3 Code server version after `brandName` in `large_text`. |
 | `providerIcons` | `Record<string, string>` | *(optional)* | Map of provider ID to custom HTTPS PNG URL. |
 | `showAllActiveModels` | `boolean` | `true` | Show every active model when multiple runs are active. |
 | `showTokenStats` | `boolean` | `true` | Show Today / Month / All-Time token counts. |
