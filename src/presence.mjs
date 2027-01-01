@@ -18,7 +18,8 @@ import { fileURLToPath } from "node:url";
 
 const INTERVAL_MS = 5_000;
 const CATALOG_TTL_MS = 60_000;
-const PEER_FETCH_TIMEOUT_MS = 1_500;
+const PEER_FETCH_TIMEOUT_MS = 3_000;
+const PEER_GRACE_MS = 15_000;
 const T3_DIR = process.env.T3_HOME ? resolve(process.env.T3_HOME) : join(homedir(), ".t3");
 const USERDATA_DIR = join(T3_DIR, "userdata");
 const DATABASE_PATH = join(USERDATA_DIR, "statev2.sqlite");
@@ -64,8 +65,8 @@ const DEFAULT_CONFIG = {
   showButtons: true,
   hiddenProjectPatterns: ["OneDrive"],
   buttons: [
-    { label: "🌌 T3 Code", url: "https://t3.codes" },
-    { label: "⚡ GitHub", url: "https://github.com/pingdotgg/t3code" },
+    { label: "T3 Code", url: "https://t3.codes" },
+    { label: "GitHub", url: "https://github.com/pingdotgg/t3code" },
   ],
   peerServer: {
     enabled: false,
@@ -111,6 +112,8 @@ const PROVIDER_NAMES = {
   pi: "Pi",
   muse: "Muse",
   fx: "fx",
+  "meta-muse": "Meta Muse",
+  "chatgpt-dot": "ChatGPT Dot",
 };
 
 const PROVIDER_EMOJIS = {
@@ -129,6 +132,7 @@ const EFFORT_LABELS = {
   xhigh: "Extra High",
   max: "Max",
   ultra: "Ultra",
+  persistent: "Persistent",
   ultracode: "Ultracode",
   ultrathink: "Ultrathink",
 };
@@ -144,6 +148,8 @@ const CACHE_PROVIDERS = [
   "pi",
   "muse",
   "fx",
+  "meta-muse",
+  "chatgpt-dot",
 ];
 
 let cachedCatalog;
@@ -325,15 +331,25 @@ function resolveModelInfo(providerId, modelSlug, optionsJson, catalog) {
       if (Array.isArray(parsed)) {
         for (const opt of parsed) {
           if (!opt || typeof opt.id !== "string") continue;
-          if (opt.id === "thought_level" || opt.id === "reasoningEffort" || opt.id === "effort") {
+          if (
+            opt.id === "thought_level" ||
+            opt.id === "reasoningEffort" ||
+            opt.id === "effort" ||
+            opt.id === "variant"
+          ) {
             const val = String(opt.value ?? "").trim();
-            if (val) {
-              effort =
+            const lower = val.toLowerCase();
+            if (val && !(opt.id === "variant" && (lower === "t3:default" || lower === "default" || lower === "none"))) {
+              const rawLabel =
                 modelMeta?.optionLabels?.[opt.id]?.[val] ??
-                EFFORT_LABELS[val.toLowerCase()] ??
+                EFFORT_LABELS[lower] ??
                 capitalize(val);
+              effort = lower === "xhigh" && rawLabel === "Extra" ? "Extra High" : rawLabel;
             }
-          } else if (opt.id === "fastMode" && opt.value === true) {
+          } else if (
+            (opt.id === "fastMode" && opt.value === true) ||
+            (opt.id === "serviceTier" && opt.value === "priority")
+          ) {
             fastMode = true;
           } else if (opt.id === "ultracode" && opt.value === true) {
             ultracode = true;
@@ -368,7 +384,7 @@ export function resolveBrandHeader(config, t3Version) {
     typeof config?.brandName === "string" && config.brandName.trim()
       ? config.brandName.trim()
       : null;
-  const prefix = customBrand ?? "🌌 T3 Code";
+  const prefix = customBrand ?? "T3 Code";
   const includeVersion =
     typeof config?.showVersion === "boolean" ? config.showVersion : !customBrand;
   return includeVersion && t3Version ? `${prefix} ${t3Version}` : prefix;
@@ -386,49 +402,66 @@ export function resolveSmallImage(providerId, modelSlug, config) {
   return MODEL_FAMILY_ICONS.gemini;
 }
 
-export function formatAction(latestItemRaw) {
-  if (typeof latestItemRaw !== "string" || !latestItemRaw) return "⚙️ Working";
+export function formatAction(latestItemRaw, runStatus = null) {
+  const fallbackForStatus = () => {
+    if (runStatus === "preparing" || runStatus === "starting" || runStatus === "queued") {
+      return "Starting";
+    }
+    if (runStatus === "waiting") return "Waiting";
+    return "Working";
+  };
+
+  if (typeof latestItemRaw !== "string" || !latestItemRaw) return fallbackForStatus();
   let item;
   try {
     item = JSON.parse(latestItemRaw);
   } catch {
-    return "⚙️ Working";
+    return fallbackForStatus();
+  }
+
+  if (
+    item.status === "completed" &&
+    item.type !== "assistant_message" &&
+    item.type !== "user_input_request" &&
+    item.type !== "secret_request"
+  ) {
+    return runStatus === "waiting" ? "Waiting" : "Thinking";
   }
 
   switch (item.type) {
     case "command_execution":
-      return "💻 Running command";
+      return "Running command";
     case "file_change":
-      return "✏️ Editing code";
+      return "Editing code";
     case "file_search":
-      return "🔍 Searching files";
+      return "Searching files";
     case "web_search":
-      return "🌐 Web search";
+      return "Web search";
     case "reasoning":
-      return "🧠 Thinking";
+      return "Thinking";
     case "assistant_message":
-      return "✍️ Writing response";
+      return "Writing response";
     case "subagent":
-      return "🤖 Running subagents";
+      return "Running subagents";
     case "todo_list":
-      return "📋 Planning";
+      return "Planning";
     case "compaction":
-      return "🗜️ Compacting context";
+      return "Compacting context";
     case "user_input_request":
     case "secret_request":
-      return "💬 Awaiting input";
+      return "Awaiting input";
     case "dynamic_tool": {
       const tool = String(item.toolName ?? "").toLowerCase();
-      if (/read|view|list_dir|cat/.test(tool)) return "📖 Reading files";
-      if (/edit|write|patch|replace/.test(tool)) return "✏️ Editing code";
-      if (/grep|find|search|glob/.test(tool)) return "🔍 Searching code";
-      if (/web|fetch|browser|preview/.test(tool)) return "🌐 Browsing web";
-      if (/bash|shell|exec|command|terminal/.test(tool)) return "💻 Running command";
-      if (/subagent|delegate|agent|swarm|workflow/.test(tool)) return "🤖 Running subagents";
-      return "🔧 Running tool";
+      if (/read|view|list_dir|cat/.test(tool)) return "Reading files";
+      if (/edit|write|patch|replace/.test(tool)) return "Editing code";
+      if (/grep|find|search|glob/.test(tool)) return "Searching code";
+      if (/web|fetch|browser|preview/.test(tool)) return "Browsing web";
+      if (/bash|shell|exec|command|terminal/.test(tool)) return "Running command";
+      if (/subagent|delegate|agent|swarm|workflow/.test(tool)) return "Running subagents";
+      return "Running tool";
     }
     default:
-      return "⚙️ Working";
+      return fallbackForStatus();
   }
 }
 
@@ -451,7 +484,7 @@ export function formatProject(projectTitle, branch, config) {
       ? branch.trim().slice(0, 20)
       : null;
 
-  return branchClean ? `📁 ${clean} (${branchClean})` : `📁 ${clean}`;
+  return branchClean ? `${clean} (${branchClean})` : clean;
 }
 
 function getContextPct(ctxRaw) {
@@ -739,19 +772,16 @@ export function formatCompactTokens(n) {
 }
 
 export function formatTokenStatsLine(stats) {
-  return `🔥 Today ${formatCompactTokens(stats.today)} · 📆 Month ${formatCompactTokens(stats.month)} · ✨ All ${formatCompactTokens(stats.all)}`;
+  return `Tokens: Today ${formatCompactTokens(stats.today)} · Month ${formatCompactTokens(stats.month)} · All ${formatCompactTokens(stats.all)}`;
 }
 
 export function formatModelsLine(groups) {
   if (groups.length === 0) return "";
   const render = (slice, remaining) => {
     const parts = [];
-    let prevProvider = null;
     for (const g of slice) {
-      const prefix = g.provider !== prevProvider ? `${g.providerEmoji} ` : "";
       const suffix = g.count > 1 ? ` ×${g.count}` : "";
-      parts.push(`${prefix}${g.modelName}${suffix}`);
-      prevProvider = g.provider;
+      parts.push(`${g.modelName}${suffix}`);
     }
     if (remaining > 0) parts.push(`+${remaining} more`);
     return parts.join(" · ");
@@ -867,8 +897,19 @@ export function readLocalSnapshot(config = loadConfig(), options = {}) {
                 run.run_id,
                 run.thread_id,
                 run.provider,
+                run.status AS run_status,
                 COALESCE(
-                  NULLIF(json_extract(turn.payload_json, '$.model'), ''),
+                  NULLIF((
+                    SELECT json_extract(t.payload_json, '$.model')
+                    FROM orchestration_v2_projection_provider_turns t
+                    WHERE (
+                      (attempt.attempt_id IS NOT NULL AND t.run_attempt_id = attempt.attempt_id)
+                      OR (attempt.provider_turn_id IS NOT NULL AND t.provider_turn_id = attempt.provider_turn_id)
+                    )
+                      AND t.status = 'running'
+                    ORDER BY t.ordinal DESC
+                    LIMIT 1
+                  ), ''),
                   json_extract(run.payload_json, '$.modelSelection.model')
                 ) AS model,
                 json_extract(run.payload_json, '$.modelSelection.options') AS model_options,
@@ -880,45 +921,45 @@ export function readLocalSnapshot(config = loadConfig(), options = {}) {
               LEFT JOIN orchestration_v2_projection_threads thread ON thread.thread_id = run.thread_id
               LEFT JOIN orchestration_v2_projection_run_attempts attempt
                 ON attempt.attempt_id = json_extract(run.payload_json, '$.activeAttemptId')
-              LEFT JOIN orchestration_v2_projection_provider_turns turn
-                ON turn.provider_turn_id = attempt.provider_turn_id AND turn.status = 'running'
               LEFT JOIN orchestration_v2_projection_provider_threads pt
-                ON pt.provider_thread_id = attempt.provider_thread_id
-              LEFT JOIN orchestration_v2_projection_provider_sessions session
-                ON session.provider_session_id = pt.provider_session_id
-              WHERE run.status = 'running'
+                ON pt.provider_thread_id = COALESCE(attempt.provider_thread_id, run.provider_thread_id)
+              WHERE run.status IN ('preparing', 'starting', 'running', 'waiting', 'queued')
                 AND run.completed_at IS NULL
-                AND (session.status IS NULL OR session.status != 'stopped')
-              ORDER BY started_at DESC, run.requested_at DESC
+                AND NOT (
+                  run.status = 'queued'
+                  AND json_valid(run.payload_json)
+                  AND json_extract(run.payload_json, '$.queueHeld') IS 1
+                )
+                AND thread.deleted_at IS NULL
+              ORDER BY COALESCE(json_extract(run.payload_json, '$.startedAt'), run.requested_at) DESC
             `)
             .all();
 
     const validRuns = rawActiveRuns.filter((r) => typeof r.model === "string" && r.model.trim());
-    let featuredAction = null;
-    if (validRuns.length > 0 && config?.showAction !== false) {
-      const featured = validRuns[0];
-      const latestItemRow = db
-        .prepare(`
-          SELECT json_object(
-            'type', i.type,
-            'status', i.status,
-            'toolName', json_extract(i.payload_json, '$.toolName'),
-            'title', json_extract(i.payload_json, '$.title')
-          ) AS latest_item
-          FROM orchestration_v2_projection_turn_items i
-          WHERE i.thread_id = ?
-            AND i.run_id = ?
-            AND i.type NOT IN ('user_message', 'checkpoint', 'notification', 'system_notice', 'handoff')
-          ORDER BY i.ordinal DESC
-          LIMIT 1
-        `)
-        .get(featured.thread_id, featured.run_id);
-      featuredAction = formatAction(latestItemRow?.latest_item);
-    }
+    const latestItemStmt =
+      validRuns.length > 0 && config?.showAction !== false
+        ? db.prepare(`
+            SELECT json_object(
+              'type', i.type,
+              'status', i.status,
+              'toolName', json_extract(i.payload_json, '$.toolName'),
+              'title', json_extract(i.payload_json, '$.title')
+            ) AS latest_item
+            FROM orchestration_v2_projection_turn_items i
+            WHERE i.thread_id = ?
+              AND i.run_id = ?
+              AND i.type NOT IN ('user_message', 'checkpoint', 'notification', 'system_notice', 'handoff')
+            ORDER BY i.ordinal DESC
+            LIMIT 1
+          `)
+        : null;
 
-    const activeRuns = validRuns.map((run, index) => {
+    const activeThreadIds = new Set();
+    const activeRuns = validRuns.map((run) => {
+      activeThreadIds.add(run.thread_id);
       const info = resolveModelInfo(run.provider, run.model, run.model_options, catalog);
       const startedAtMs = Date.parse(run.started_at || run.requested_at);
+      const latestItemRow = latestItemStmt ? latestItemStmt.get(run.thread_id, run.run_id) : null;
       return {
         provider: run.provider,
         providerDisplayName: info.providerDisplayName,
@@ -930,18 +971,164 @@ export function readLocalSnapshot(config = loadConfig(), options = {}) {
         fastMode: info.fastMode,
         ultracode: info.ultracode,
         interactionMode: run.interaction_mode ?? null,
+        runStatus: run.run_status ?? "running",
         startedAtMs: Number.isFinite(startedAtMs) ? startedAtMs : Date.now(),
-        action: index === 0 ? featuredAction : null,
+        action: config?.showAction !== false ? formatAction(latestItemRow?.latest_item, run.run_status) : null,
         contextPct: config?.showContextUsage !== false ? getContextPct(run.context_usage) : null,
       };
     });
 
     let subagentCount = 0;
-    if (t3Running && !options.forceIdle && validRuns.length > 0) {
-      const subagentRow = db
-        .prepare("SELECT COUNT(*) AS n FROM orchestration_v2_projection_subagents WHERE status = 'running'")
-        .get();
-      subagentCount = Number(subagentRow?.n ?? 0);
+    const subagentCoveredThreads = new Set();
+    if (t3Running && !options.forceIdle) {
+      let runningSubagents = [];
+      try {
+        runningSubagents = db
+          .prepare(`
+            SELECT
+              sub.subagent_id,
+              sub.thread_id,
+              sub.provider,
+              sub.origin,
+              sub.child_thread_id,
+              sub.status,
+              sub.started_at,
+              COALESCE(
+                NULLIF(json_extract(sub.payload_json, '$.executedModel'), ''),
+                NULLIF(json_extract(sub.payload_json, '$.modelSelection.model'), ''),
+                NULLIF(json_extract(sub.payload_json, '$.model'), ''),
+                json_extract(parent_run.payload_json, '$.modelSelection.model')
+              ) AS model,
+              COALESCE(
+                json_extract(sub.payload_json, '$.modelSelection.options'),
+                json_extract(parent_run.payload_json, '$.modelSelection.options')
+              ) AS model_options,
+              json_extract(sub.payload_json, '$.remoteChild') IS NOT NULL AS is_remote
+            FROM orchestration_v2_projection_subagents sub
+            JOIN orchestration_v2_projection_threads owner ON owner.thread_id = sub.thread_id
+            LEFT JOIN orchestration_v2_projection_runs parent_run ON parent_run.run_id = sub.run_id
+            WHERE sub.status IN ('running', 'pending', 'waiting')
+              AND owner.deleted_at IS NULL
+              AND owner.archived_at IS NULL
+          `)
+          .all();
+      } catch {
+        // Ignore schema variations on older T3 Code databases.
+      }
+
+      for (const sub of runningSubagents) {
+        const coveredByChildRun = Boolean(sub.child_thread_id && activeThreadIds.has(sub.child_thread_id));
+        if (coveredByChildRun) {
+          continue;
+        }
+        const parentActive = activeThreadIds.has(sub.thread_id);
+        const isNative = sub.origin === "provider_native";
+        const isRemote = Boolean(sub.is_remote);
+        const hasModel = typeof sub.model === "string" && sub.model.trim();
+        if (hasModel && (!parentActive || (!isNative && !isRemote))) {
+          const info = resolveModelInfo(sub.provider, sub.model, sub.model_options, catalog);
+          const startedAtMs = Date.parse(sub.started_at || "");
+          subagentCoveredThreads.add(sub.thread_id);
+          activeRuns.push({
+            provider: sub.provider,
+            providerDisplayName: info.providerDisplayName,
+            providerVersion: info.providerVersion,
+            providerEmoji: info.providerEmoji,
+            modelSlug: sub.model,
+            modelName: info.modelName,
+            effort: info.effort,
+            fastMode: info.fastMode,
+            ultracode: info.ultracode,
+            interactionMode: null,
+            runStatus: sub.status ?? "running",
+            isSubagent: true,
+            ...(isRemote ? { isRemoteSubagent: true } : {}),
+            startedAtMs: Number.isFinite(startedAtMs) ? startedAtMs : Date.now(),
+            action: config?.showAction !== false ? "Running subagents" : null,
+            contextPct: null,
+          });
+        } else if (!isRemote) {
+          subagentCount += 1;
+        }
+      }
+
+      let pendingBgRows = [];
+      try {
+        pendingBgRows = db
+          .prepare(`
+            SELECT
+              pt.thread_id,
+              COALESCE(latest_run.provider, pt.provider) AS provider,
+              pt.updated_at,
+              json_extract(pt.payload_json, '$.pendingBackgroundTasks') AS pending_tasks,
+              json_extract(pt.payload_json, '$.contextUsage') AS context_usage,
+              json_extract(latest_run.payload_json, '$.modelSelection.model') AS model,
+              json_extract(latest_run.payload_json, '$.modelSelection.options') AS model_options,
+              json_extract(latest_run.payload_json, '$.startedAt') AS started_at,
+              latest_run.requested_at AS requested_at
+            FROM orchestration_v2_projection_provider_threads pt
+            JOIN orchestration_v2_projection_threads owner ON owner.thread_id = pt.thread_id
+            LEFT JOIN orchestration_v2_projection_runs latest_run
+              ON latest_run.run_id = (
+                SELECT r.run_id
+                FROM orchestration_v2_projection_runs r
+                WHERE r.thread_id = pt.thread_id
+                ORDER BY r.ordinal DESC
+                LIMIT 1
+              )
+            WHERE owner.deleted_at IS NULL
+              AND owner.archived_at IS NULL
+              AND json_valid(pt.payload_json)
+              AND json_array_length(pt.payload_json, '$.pendingBackgroundTasks') > 0
+              AND EXISTS (
+                SELECT 1 FROM json_each(pt.payload_json, '$.pendingBackgroundTasks') AS task
+                WHERE json_extract(task.value, '$.awaited') = 1
+                   OR json_extract(task.value, '$.kind') IN ('subagent', 'background_task')
+              )
+          `)
+          .all();
+      } catch {
+        // Ignore schema variations on older T3 Code databases.
+      }
+
+      const seenBgThreads = new Set();
+      for (const bg of pendingBgRows) {
+        if (
+          activeThreadIds.has(bg.thread_id) ||
+          subagentCoveredThreads.has(bg.thread_id) ||
+          seenBgThreads.has(bg.thread_id)
+        ) {
+          continue;
+        }
+        if (typeof bg.model !== "string" || !bg.model.trim()) continue;
+        seenBgThreads.add(bg.thread_id);
+
+        let hasSubagentTask = false;
+        try {
+          const tasks = JSON.parse(bg.pending_tasks || "[]");
+          hasSubagentTask = Array.isArray(tasks) && tasks.some((t) => t?.kind === "subagent");
+        } catch {}
+
+        const info = resolveModelInfo(bg.provider, bg.model, bg.model_options, catalog);
+        const startedAtMs = Date.parse(bg.started_at || bg.requested_at || bg.updated_at || "");
+        activeRuns.push({
+          provider: bg.provider,
+          providerDisplayName: info.providerDisplayName,
+          providerVersion: info.providerVersion,
+          providerEmoji: info.providerEmoji,
+          modelSlug: bg.model,
+          modelName: info.modelName,
+          effort: info.effort,
+          fastMode: info.fastMode,
+          ultracode: info.ultracode,
+          interactionMode: null,
+          runStatus: "background",
+          isBackground: true,
+          startedAtMs: Number.isFinite(startedAtMs) ? startedAtMs : Date.now(),
+          action: config?.showAction !== false ? (hasSubagentTask ? "Running subagents" : "Background task") : null,
+          contextPct: config?.showContextUsage !== false ? getContextPct(bg.context_usage) : null,
+        });
+      }
     }
 
     let lastCompleted = null;
@@ -995,6 +1182,19 @@ export function readLocalSnapshot(config = loadConfig(), options = {}) {
   }
 }
 
+function normalizeEffortLabel(label) {
+  if (typeof label !== "string") return null;
+  const trimmed = label.trim();
+  if (!trimmed) return null;
+  return trimmed === "Extra" ? "Extra High" : trimmed;
+}
+
+function normalizeActionLabel(label) {
+  if (typeof label !== "string") return null;
+  const cleaned = label.replace(/^[^\p{L}\p{N}]+/u, "").trim();
+  return cleaned || null;
+}
+
 export function buildActivityFromSnapshots(localSnapshot, peerResults = [], peerCache = {}, config = {}) {
   const localTokens = localSnapshot?.tokenStats ?? { todayKey: "", monthKey: "", today: 0, month: 0, all: 0 };
   let totalToday = Number(localTokens.today) || 0;
@@ -1025,29 +1225,42 @@ export function buildActivityFromSnapshots(localSnapshot, peerResults = [], peer
   }
   if (onlineT3Snaps.length === 0) return null;
 
-  const allActiveRuns = [];
+  const rawActiveRuns = [];
   let totalSubagents = 0;
   let totalRunsToday = 0;
   let totalThreadsToday = 0;
+  let peerHasActiveWork = false;
+
+  for (const pr of peerResults ?? []) {
+    if (pr?.online && pr.snapshot?.t3Running && (pr.snapshot.activeRuns?.length ?? 0) > 0) {
+      peerHasActiveWork = true;
+    }
+  }
 
   for (const snap of onlineT3Snaps) {
     totalSubagents += Number(snap.subagentCount) || 0;
     totalRunsToday += Number(snap.runsToday) || 0;
     totalThreadsToday += Number(snap.threadsToday) || 0;
     for (const run of snap.activeRuns ?? []) {
-      allActiveRuns.push({
+      if (run.isRemoteSubagent && peerHasActiveWork) continue;
+      rawActiveRuns.push({
         ...run,
         host: run.host || snap.host,
       });
     }
   }
-  allActiveRuns.sort((a, b) => (Number(b.startedAtMs) || 0) - (Number(a.startedAtMs) || 0));
+
+  const primaryRuns = rawActiveRuns.filter((r) => !r.isBackground && !r.isSubagent);
+  const aiRuns = rawActiveRuns.filter((r) => !r.isBackground);
+  const backgroundRuns = rawActiveRuns.filter((r) => r.isBackground);
+  const displayedRuns = aiRuns.length > 0 ? aiRuns : backgroundRuns;
+  const extraBackgroundCount = aiRuns.length > 0 ? backgroundRuns.length : 0;
 
   const t3Version = localSnapshot?.t3Version || onlineT3Snaps[0]?.t3Version || "Nightly";
   const brandHeader = resolveBrandHeader(config, t3Version);
   const buttons = resolveButtons(config);
 
-  if (allActiveRuns.length === 0) {
+  if (displayedRuns.length === 0) {
     if (config?.showIdle === false) return null;
 
     let latestCompleted = null;
@@ -1071,16 +1284,16 @@ export function buildActivityFromSnapshots(localSnapshot, peerResults = [], peer
 
     const idleStartMs = Number.isFinite(completedMs) ? completedMs : idleFallbackStartMs;
     const details = clampText(
-      latestCompleted ? `🌙 Standby · Last: ${latestCompleted.modelName}` : "🌙 Standby · Ready to build",
+      latestCompleted ? `Standby · Last: ${latestCompleted.modelName}` : "Standby · Ready",
     );
     const state = clampText(
       config?.showTokenStats !== false && mergedTokens.all > 0
         ? formatTokenStatsLine(mergedTokens)
-        : `🔥 ${totalRunsToday} runs · ${totalThreadsToday} threads today`,
+        : `${totalRunsToday} runs · ${totalThreadsToday} threads today`,
     );
-    const onlineHostsBadge = onlineT3Snaps.length > 1 ? ` · 🖥️ ${onlineT3Snaps.length} online` : "";
+    const onlineHostsBadge = onlineT3Snaps.length > 1 ? ` · ${onlineT3Snaps.length} hosts online` : "";
     const largeText = clampText(
-      `${brandHeader} · Standby${onlineHostsBadge} · 🔥 ${totalRunsToday} runs today`,
+      `${brandHeader} · Standby${onlineHostsBadge} · ${totalRunsToday} runs today`,
     );
 
     const assets = {
@@ -1089,7 +1302,7 @@ export function buildActivityFromSnapshots(localSnapshot, peerResults = [], peer
     };
     if (latestCompleted) {
       assets.small_image = resolveSmallImage(latestCompleted.provider, latestCompleted.modelSlug, config);
-      const smallText = clampText(`💤 Idle · Last: ${latestCompleted.providerDisplayName}`);
+      const smallText = clampText(`Idle · Last: ${latestCompleted.providerDisplayName}`);
       if (smallText) assets.small_text = smallText;
     }
 
@@ -1106,28 +1319,45 @@ export function buildActivityFromSnapshots(localSnapshot, peerResults = [], peer
 
   idleFallbackStartMs = Date.now();
 
-  const featured = allActiveRuns[0];
-  const modelSummary = summarizeActiveModels(allActiveRuns, { providers: {} });
-  const activeHosts = [...new Set(allActiveRuns.map((r) => r.host).filter(Boolean))];
-  const actionLabel = config?.showAction !== false && featured.action ? featured.action : null;
+  const runPriority = (r) => {
+    if (!r.isBackground && !r.isSubagent && r.runStatus !== "waiting") return 0;
+    if (!r.isBackground && !r.isSubagent) return 1;
+    if (r.isSubagent) return 2;
+    return 3;
+  };
+  const sortedDisplayedRuns = [...displayedRuns].sort((a, b) => {
+    const prioDiff = runPriority(a) - runPriority(b);
+    if (prioDiff !== 0) return prioDiff;
+    return (Number(b.startedAtMs) || 0) - (Number(a.startedAtMs) || 0);
+  });
+
+  const featured = sortedDisplayedRuns[0];
+  const timerSource = primaryRuns.length > 0 ? primaryRuns : displayedRuns;
+  const validStartTimes = timerSource.map((r) => Number(r.startedAtMs)).filter((n) => Number.isFinite(n) && n > 0);
+  const sessionStartMs = validStartTimes.length > 0 ? Math.min(...validStartTimes) : featured.startedAtMs;
+
+  const modelSummary = summarizeActiveModels(sortedDisplayedRuns, { providers: {} });
+  const activeHosts = [...new Set(rawActiveRuns.map((r) => r.host).filter(Boolean))];
+  const featuredEffort = normalizeEffortLabel(featured.effort);
+  const actionLabel = config?.showAction !== false ? normalizeActionLabel(featured.action) : null;
 
   let details;
   if (config?.showAllActiveModels !== false && modelSummary.groups.length > 1 && modelSummary.modelsLine) {
     details = clampText(modelSummary.modelsLine);
   } else {
     const countSuffix = modelSummary.groups[0]?.count > 1 ? ` ×${modelSummary.groups[0].count}` : "";
-    const emoji = featured.providerEmoji || PROVIDER_EMOJIS[featured.provider] || "🤖";
-    const detailParts = [`${emoji} ${featured.modelName}${countSuffix}`];
-    if (featured.effort) {
-      detailParts.push(featured.fastMode ? `${featured.effort} ⚡Fast` : featured.effort);
-    } else if (featured.fastMode) {
-      detailParts.push("⚡Fast");
+    const detailParts = [`${featured.modelName}${countSuffix}`];
+    if (featuredEffort) {
+      detailParts.push(featuredEffort);
     }
-    if (featured.ultracode && !/ultracode/i.test(featured.effort ?? "")) {
+    if (featured.fastMode) {
+      detailParts.push("Fast");
+    }
+    if (featured.ultracode && !/ultracode/i.test(featuredEffort ?? "")) {
       detailParts.push("Ultracode");
     }
     if (featured.interactionMode === "plan") {
-      detailParts.push("📐 Plan");
+      detailParts.push("Plan");
     }
     if (actionLabel) {
       detailParts.push(actionLabel);
@@ -1135,10 +1365,16 @@ export function buildActivityFromSnapshots(localSnapshot, peerResults = [], peer
     details = clampText(detailParts.join(" · "));
   }
 
-  const parallelBadge =
-    config?.showParallelCount !== false && (allActiveRuns.length > 1 || totalSubagents > 0)
-      ? `🤖 ${allActiveRuns.length} active${totalSubagents > 0 ? ` (+${totalSubagents} sub)` : ""}`
-      : null;
+  let parallelBadge = null;
+  if (config?.showParallelCount !== false) {
+    const extras = [];
+    if (totalSubagents > 0) extras.push(`+${totalSubagents} sub`);
+    if (extraBackgroundCount > 0) extras.push(`+${extraBackgroundCount} bg`);
+    if (displayedRuns.length > 1 || extras.length > 0) {
+      const baseLabel = aiRuns.length > 0 ? `${displayedRuns.length} active` : `${displayedRuns.length} background`;
+      parallelBadge = extras.length > 0 ? `${baseLabel} (${extras.join(", ")})` : baseLabel;
+    }
+  }
 
   const stateParts = [];
   if (config?.showTokenStats !== false && mergedTokens.all > 0) {
@@ -1146,7 +1382,7 @@ export function buildActivityFromSnapshots(localSnapshot, peerResults = [], peer
   } else {
     if (actionLabel) stateParts.push(actionLabel);
     if (parallelBadge) stateParts.push(parallelBadge);
-    stateParts.push(`🔥 ${totalRunsToday} runs today`);
+    stateParts.push(`${totalRunsToday} runs today`);
   }
   const state = clampText(stateParts.join(" · "));
 
@@ -1154,29 +1390,29 @@ export function buildActivityFromSnapshots(localSnapshot, peerResults = [], peer
   if (actionLabel) largeTextParts.push(actionLabel);
   if (parallelBadge) largeTextParts.push(parallelBadge);
   if (activeHosts.length > 1) {
-    largeTextParts.push(`🖥️ ${activeHosts.length} hosts`);
+    largeTextParts.push(`${activeHosts.length} hosts`);
   } else if (activeHosts.length === 1 && activeHosts[0] !== localSnapshot?.host) {
-    largeTextParts.push(`🖥️ ${activeHosts[0]}`);
+    largeTextParts.push(activeHosts[0]);
   } else if (!parallelBadge) {
-    largeTextParts.push(`🔥 ${totalRunsToday} runs today`);
+    largeTextParts.push(`${totalRunsToday} runs today`);
   }
   const largeText = clampText(largeTextParts.join(" · "));
 
   const ctxBadge =
     config?.showContextUsage !== false && Number.isFinite(featured.contextPct)
-      ? `📊 ${featured.contextPct}% ctx`
+      ? `${featured.contextPct}% context`
       : null;
   let smallText;
   if (modelSummary.providerNames.length > 1) {
-    const smallParts = [`✨ ${modelSummary.providerNames.join(" + ")}`, `${modelSummary.groups.length} models`];
+    const smallParts = [`${modelSummary.providerNames.join(" + ")}`, `${modelSummary.groups.length} models`];
     if (ctxBadge) smallParts.push(ctxBadge);
     smallText = clampText(smallParts.join(" · "));
   } else {
     const pName =
       featured.providerDisplayName ?? PROVIDER_NAMES[featured.provider] ?? capitalize(featured.provider || "Agent");
     const smallParts = [
-      `✨ ${pName}${featured.providerVersion ? ` v${featured.providerVersion}` : ""}`,
-      `${featured.modelName}${featured.effort ? ` [${featured.effort}]` : ""}`,
+      `${pName}${featured.providerVersion ? ` v${featured.providerVersion}` : ""}`,
+      `${featured.modelName}${featuredEffort ? ` (${featuredEffort})` : ""}`,
     ];
     if (ctxBadge) smallParts.push(ctxBadge);
     smallText = clampText(smallParts.join(" · "));
@@ -1186,8 +1422,8 @@ export function buildActivityFromSnapshots(localSnapshot, peerResults = [], peer
     type: 0,
     ...(details ? { details } : {}),
     ...(state ? { state } : {}),
-    ...(Number.isFinite(featured.startedAtMs)
-      ? { timestamps: { start: Math.floor(featured.startedAtMs / 1_000) } }
+    ...(Number.isFinite(sessionStartMs)
+      ? { timestamps: { start: Math.floor(sessionStartMs / 1_000) } }
       : {}),
     assets: {
       large_image: resolveLargeImage(config),
@@ -1293,7 +1529,15 @@ function syncPeerServer(config) {
       !Number.isFinite(Date.parse(latestLocalSnapshot.updatedAt || "")) ||
       Date.now() - Date.parse(latestLocalSnapshot.updatedAt) > INTERVAL_MS;
     if (stale) {
-      latestLocalSnapshot = readLocalSnapshot(curConfig);
+      try {
+        latestLocalSnapshot = readLocalSnapshot(curConfig);
+      } catch {
+        if (!latestLocalSnapshot) {
+          res.writeHead(503, { "content-type": "application/json", "cache-control": "no-store" });
+          res.end('{"error":"unavailable"}\n');
+          return;
+        }
+      }
     }
     res.writeHead(200, { "content-type": "application/json", "cache-control": "no-store" });
     res.end(JSON.stringify(latestLocalSnapshot) + "\n");
@@ -1311,6 +1555,7 @@ function syncPeerServer(config) {
 }
 
 let inMemoryPeerCache = null;
+const peerLastOnline = new Map();
 
 function loadPeerCache() {
   if (inMemoryPeerCache) return inMemoryPeerCache;
@@ -1331,12 +1576,14 @@ function savePeerCacheIfChanged(cache, dirty) {
 async function fetchPeers(config) {
   const peers = Array.isArray(config?.peers) ? config.peers : [];
   if (peers.length === 0) return [];
+  const now = Date.now();
 
   const results = await Promise.all(
     peers.map(async (peer) => {
       if (!peer || typeof peer.url !== "string" || !/^https?:\/\//i.test(peer.url.trim())) {
         return { peer, online: false, snapshot: null };
       }
+      const key = peer.name || peer.url.trim();
       try {
         const headers = {};
         if (typeof peer.token === "string" && peer.token.trim()) {
@@ -1346,11 +1593,16 @@ async function fetchPeers(config) {
           headers,
           signal: AbortSignal.timeout(PEER_FETCH_TIMEOUT_MS),
         });
-        if (!res.ok) return { peer, online: false, snapshot: null };
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
         const snapshot = await res.json();
-        if (!snapshot || snapshot.version !== 1) return { peer, online: false, snapshot: null };
+        if (!snapshot || snapshot.version !== 1) throw new Error("Invalid peer snapshot");
+        peerLastOnline.set(key, { snapshot, at: now });
         return { peer, online: true, snapshot };
       } catch {
+        const prev = peerLastOnline.get(key);
+        if (prev && now - prev.at <= PEER_GRACE_MS) {
+          return { peer, online: true, snapshot: prev.snapshot, stale: true };
+        }
         return { peer, online: false, snapshot: null };
       }
     }),
